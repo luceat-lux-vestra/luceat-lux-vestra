@@ -171,6 +171,7 @@ A living knowledge base of backend engineering, software architecture, distribut
 Automatically selected from public upstream issues and pull requests: up to one recent verified upstream fix and three evidence-rich reports based on reproducibility, technical analysis, and empirical evidence; not manually pinned.
 
 <!-- OSS-NOTABLE:START -->
+- **Issue · Upstream fix** · [HotswapProjects/HotswapAgent#443: Not reloading i18n message bundles and mybatis xml mappers.](https://github.com/HotswapProjects/HotswapAgent/issues/443) — reported 2022-10-08 · [Fix PR #788](https://github.com/HotswapProjects/HotswapAgent/pull/788) merged 2026-12-03
 - **Issue** · [JetBrains/jcef#47: \[remote\] RemoteClient.dispose() skips process-global MessageRouter config cleanup](https://github.com/JetBrains/jcef/issues/47) — 2026-10-22
 - **Issue** · [zed-industries/zed#61865: Document highlights query only the first capable language server, so a secondary server's highlights never appear](https://github.com/zed-industries/zed/issues/61865) — 2026-07-29
 - **Issue** · [zed-industries/zed#61863: Inlay hint label parts drop the LSP command field, so hint-embedded actions can never be invoked](https://github.com/zed-industries/zed/issues/61863) — 2026-07-29
@@ -179,10 +180,10 @@ Automatically selected from public upstream issues and pull requests: up to one 
 ### Recent Contributions
 
 <!-- OSS-CONTRIBUTIONS:START -->
-- **Issue · Commented** · [HotswapProjects/HotswapAgent#443: Not reloading i18n message bundles and mybatis xml mappers.](https://github.com/HotswapProjects/HotswapAgent/issues/443) — 2026-12-02
 - **Issue** · [zen-browser/desktop#9487: user fault. not an issue.](https://github.com/zen-browser/desktop/issues/9487) — 2026-12-01
 - **Issue · Commented** · [zen-browser/desktop#11230: Keep crashing on Windows 11, it starts with the version 1.17.3b](https://github.com/zen-browser/desktop/issues/11230) — 2026-12-01
 - **Issue** · [gateixeira/live-actions#28: Missed workflow_run completion can leave runs permanently in_progress](https://github.com/gateixeira/live-actions/issues/28) — 2026-11-21
+- **Issue** · [yuin/rushdown#2: Safe Index/Segment APIs can invoke UB through unchecked string slicing](https://github.com/yuin/rushdown/issues/2) — 2026-11-21
 - **Commented on Issue** · [usebruno/bruno#8576: System Proxy (PAC) mode is ~2s slower per request due to myIpAddress() calling out to 8.8.8.8:53](https://github.com/usebruno/bruno/issues/8576) — 2026-09-15
 - **Commented on Issue** · [spring-projects/spring-tools#1889: \[Question\] Any plans to support Zed editor?](https://github.com/spring-projects/spring-tools/issues/1889) — 2026-09-02
 <!-- OSS-CONTRIBUTIONS:END -->
