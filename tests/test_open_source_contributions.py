@@ -51,7 +51,7 @@ def mock_api(*, authored_issues=(), authored_prs=(), commented_issues=(), commen
                 "items": list(items)[:params["per_page"]],
                 "incomplete_results": bool(incomplete_query and incomplete_query in query),
             }
-        match = re.fullmatch(r"/repos/([^/]+/[^/]+)/(issues|pulls)/(\d+)/(comments|reviews)", path)
+        match = re.fullmatch(r"/repos/([^/]+/[^/]+)/(issues|pulls)/(\d+)/(comments|reviews|timeline)", path)
         if match:
             repo, family, number, endpoint = match.groups()
             records = details.get((repo, int(number), family, endpoint), [])
@@ -188,6 +188,110 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertIn("JetBrains/jcef#47", lines[0])
         self.assertEqual(excluded, {("jetbrains/jcef", 47)})
+
+    def test_verified_outcome_adds_old_low_score_report_without_displacing_evidence(self):
+        repo = "external/project"
+        old = issue(repo, 42)
+        old.update(body="Mapper changes are not loaded.", created_at="2022-10-08T00:00:00Z",
+                   state="closed", state_reason="completed", closed_at="2026-12-03T08:04:36Z")
+        strong = [issue("other/project", number) for number in range(1, 4)]
+        for report in strong:
+            report["body"] = (
+                "Steps to reproduce. Expected behavior. Actual behavior. Environment. "
+                "Measured 70 MiB RSS. Root cause and performance regression. " * 15
+            )
+        source = {
+            "repository_url": old["repository_url"], "number": 788,
+            "body": "Fixes #42 (mapper reload).",
+            "pull_request": {"merged_at": "2026-12-03T08:04:33Z"},
+        }
+        api, calls = mock_api(
+            authored_issues=[old, *strong],
+            details={(repo, 42, "issues", "timeline"): [
+                {"event": "cross-referenced", "source": {"issue": source}}
+            ]},
+        )
+        with patch.object(subject, "github_json", side_effect=api):
+            lines, selected = subject.notable_external_contributions()
+            recent = subject.external_contributions(excluded_keys=selected)
+        self.assertEqual(len(lines), 4)
+        self.assertIn("**Issue · Upstream fix**", lines[0])
+        self.assertIn("reported 2022-10-08", lines[0])
+        self.assertIn("[Fix PR #788](https://github.com/external/project/pull/788) merged 2026-12-03", lines[0])
+        self.assertIn((repo, 42), selected)
+        self.assertNotIn("external/project#42", "\n".join(recent))
+        self.assertTrue(all("is:public" in args["q"] for p, args in calls
+                            if p == "/search/issues" and args.get("sort") == "created"))
+
+    def test_unverified_outcomes_do_not_qualify(self):
+        repo = "external/project"
+        report = issue(repo, 42)
+        report.update(body="Short report", state="closed", state_reason="completed",
+                      closed_at="2026-12-03T08:04:36Z")
+        source = {"repository_url": report["repository_url"], "number": 9,
+                  "body": "Fixes #42", "pull_request": {"merged_at": "2026-12-03T08:04:33Z"}}
+        for override in (
+            {"body": "Refs #42"},
+            {"body": "Fixes #420"},
+            {"body": "Fixes other/project#42"},
+            {"repository_url": "https://api.github.com/repos/other/project"},
+            {"pull_request": {"merged_at": None}},
+            {"pull_request": {"merged_at": "2026-12-04T00:00:00Z"}},
+            {"pull_request": {}},
+        ):
+            with self.subTest(override=override):
+                api, _ = mock_api(authored_issues=[report], details={
+                    (repo, 42, "issues", "timeline"): [
+                        {"event": "cross-referenced", "source": {"issue": {**source, **override}}}
+                    ]
+                })
+                with patch.object(subject, "github_json", side_effect=api):
+                    self.assertEqual(subject.notable_external_contributions()[1], set())
+        for reason in ("not_planned", "duplicate", None):
+            with self.subTest(reason=reason):
+                api, calls = mock_api(authored_issues=[{**report, "state_reason": reason}])
+                with patch.object(subject, "github_json", side_effect=api):
+                    self.assertEqual(subject.notable_external_contributions()[1], set())
+                self.assertFalse(any(path.endswith("/timeline") for path, _ in calls))
+
+    def test_outcome_lane_selects_latest_verified_closure_and_paginates(self):
+        repo = "external/project"
+        reports = []
+        details = {}
+        for number, day in ((1, "01"), (2, "02"), (3, "03")):
+            report = issue(repo, number)
+            report.update(state="closed", state_reason="completed",
+                          closed_at=f"2026-12-{day}T12:00:00Z")
+            reports.append(report)
+            if number != 3:
+                details[(repo, number, "issues", "timeline")] = [
+                    {"event": "commented"} for _ in range(100)
+                ] + [{"event": "cross-referenced", "source": {"issue": {
+                    "repository_url": report["repository_url"], "number": 90 + number,
+                    "body": f"Fixes #{number}",
+                    "pull_request": {"merged_at": f"2026-12-{day}T11:59:59Z"},
+                }}}]
+        api, calls = mock_api(authored_issues=reports, details=details)
+        with patch.object(subject, "github_json", side_effect=api):
+            lines, selected = subject.notable_external_contributions()
+        self.assertEqual(selected, {(repo, 2)})
+        self.assertIn("Fix PR #92", lines[0])
+        self.assertEqual([args["page"] for path, args in calls if path.endswith("/2/timeline")], [1, 2])
+        self.assertFalse(any(path.endswith("/1/timeline") for path, _ in calls))
+
+    def test_outcome_timeline_failure_is_fatal(self):
+        report = issue("external/project", 42)
+        report.update(state="closed", state_reason="completed", closed_at="2026-12-03T00:00:00Z")
+        api, _ = mock_api(authored_issues=[report])
+
+        def broken(path, params=None):
+            if path.endswith("/timeline"):
+                raise OSError("GitHub unavailable")
+            return api(path, params)
+
+        with patch.object(subject, "github_json", side_effect=broken):
+            with self.assertRaises(OSError):
+                subject.notable_external_contributions()
 
     def test_notable_reports_are_removed_from_recent_slots(self):
         pinned = issue("JetBrains/jcef", 47, updated="2026-11-19T00:00:00Z")

@@ -28,6 +28,8 @@ USER_AGENT = "luceat-lux-vestra-profile-updater/2.0"
 LATEST_WRITING_LIMIT = 5
 NOTABLE_UPSTREAM_LIMIT = 3
 NOTABLE_EVIDENCE_THRESHOLD = 7
+NOTABLE_OUTCOME_LIMIT = 1
+NOTABLE_TIMELINE_PAGE_LIMIT = 10
 
 SECTIONS = {
     "writing": ("<!-- LATEST-WRITING:START -->", "<!-- LATEST-WRITING:END -->"),
@@ -364,9 +366,66 @@ def _upstream_evidence_score(raw: dict[str, Any]) -> int:
     return score
 
 
+def _verified_issue_fix(raw: dict[str, Any], item: dict[str, Any]) -> dict[str, Any] | None:
+    """Recognize a same-repository merged PR with an explicit closing reference.
+
+    A closed issue, a commit mention, or a generic cross-reference alone is
+    insufficient. Prefer false negatives to claiming an unverified fix.
+    """
+    if raw.get("state") != "closed" or raw.get("state_reason") != "completed":
+        return None
+    closed = str(raw.get("closed_at") or "")
+    if not iso_date(closed):
+        return None
+    repo = item["repo"]
+    number = item["number"]
+    target = rf"(?:{re.escape(repo)})?#{number}\b|https://github\.com/{re.escape(repo)}/issues/{number}\b"
+    closing = re.compile(
+        rf"^\s*(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s+(?:{target})",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    fixes: dict[int, dict[str, Any]] = {}
+    for page in range(1, NOTABLE_TIMELINE_PAGE_LIMIT + 1):
+        events = github_json(
+            f"/repos/{repo}/issues/{number}/timeline",
+            {"per_page": 100, "page": page},
+        )
+        if not isinstance(events, list):
+            raise RuntimeError("GitHub issue timeline was incomplete")
+        for event in events:
+            if event.get("event") != "cross-referenced":
+                continue
+            source = (event.get("source") or {}).get("issue") or {}
+            if str(source.get("repository_url") or "").lower() != f"{GITHUB_API}/repos/{repo}".lower():
+                continue
+            pr = source.get("pull_request") or {}
+            merged = str(pr.get("merged_at") or "")
+            pr_number = source.get("number")
+            if (
+                not iso_date(merged)
+                or datetime.fromisoformat(merged.replace("Z", "+00:00"))
+                > datetime.fromisoformat(closed.replace("Z", "+00:00"))
+                or not isinstance(pr_number, int)
+                or pr_number <= 0
+                or not closing.search(str(source.get("body") or ""))
+            ):
+                continue
+            fixes[pr_number] = {
+                "number": pr_number,
+                "url": f"https://github.com/{repo}/pull/{pr_number}",
+                "merged_at": merged,
+            }
+        if len(events) < 100:
+            break
+    else:
+        raise RuntimeError("GitHub issue timeline exceeds verification limit")
+    return max(fixes.values(), key=lambda fix: (fix["merged_at"], fix["number"]), default=None)
+
+
 def notable_external_contributions() -> tuple[list[str], set[tuple[str, int]]]:
-    """Automatically select evidence-rich upstream work, without manual allowlists."""
+    """Select recent verified upstream outcomes plus evidence-rich work."""
     candidates: dict[tuple[str, int], tuple[int, dict[str, Any], str]] = {}
+    completed: dict[tuple[str, int], tuple[dict[str, Any], dict[str, Any], str]] = {}
     for kind in ("issue", "pr"):
         # Search multiple pages so older valuable reports do not disappear as
         # newer issues are filed. The GitHub Search API caps results at 1,000.
@@ -374,7 +433,7 @@ def notable_external_contributions() -> tuple[list[str], set[tuple[str, int]]]:
             result = github_json(
                 "/search/issues",
                 {
-                    "q": f"author:{USER} is:{kind} -user:{USER}",
+                    "q": f"author:{USER} is:{kind} is:public -user:{USER}",
                     "sort": "created",
                     "order": "desc",
                     "per_page": 100,
@@ -390,18 +449,35 @@ def notable_external_contributions() -> tuple[list[str], set[tuple[str, int]]]:
                 item = _external_thread(raw)
                 if item is None or not item["title"] or not item["url"]:
                     continue
-                score = _upstream_evidence_score(raw)
-                if score < NOTABLE_EVIDENCE_THRESHOLD:
-                    continue
                 item["kind"] = "PR" if kind == "pr" else "Issue"
                 created = str(raw.get("created_at") or item["updated_at"])
-                candidates[item["key"]] = (score, item, created)
+                if kind == "issue" and raw.get("state") == "closed" and raw.get("state_reason") == "completed":
+                    completed[item["key"]] = (raw, item, created)
+                score = _upstream_evidence_score(raw)
+                if score >= NOTABLE_EVIDENCE_THRESHOLD:
+                    candidates[item["key"]] = (score, item, created)
             if len(batch) < 100:
                 break
         else:
             # Avoid representing a truncated search as complete ranking.
             if int(result.get("total_count") or 0) > 1000:
                 raise RuntimeError("GitHub notable contribution search exceeds 1,000 results")
+
+    # A bounded outcome lane preserves evidence-rich reports instead of
+    # displacing them with a flood of recently closed issues.
+    outcomes: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+    for raw, item, created in sorted(
+        completed.values(),
+        key=lambda entry: (str(entry[0].get("closed_at") or ""), entry[1]["key"]),
+        reverse=True,
+    ):
+        fix = _verified_issue_fix(raw, item)
+        if fix is None:
+            continue
+        outcomes.append((item, created, fix))
+        candidates.pop(item["key"], None)
+        if len(outcomes) >= NOTABLE_OUTCOME_LIMIT:
+            break
 
     ranked = sorted(
         candidates.values(),
@@ -415,14 +491,21 @@ def notable_external_contributions() -> tuple[list[str], set[tuple[str, int]]]:
     )
     selected = ranked[:NOTABLE_UPSTREAM_LIMIT]
     lines = [
+        f"- **Issue · Upstream fix** · "
+        f"[{item['repo']}#{item['number']}: {item['title']}]({item['url']})"
+        f" — reported {iso_date(created)} · "
+        f"[Fix PR #{fix['number']}]({fix['url']}) merged {iso_date(fix['merged_at'])}"
+        for item, created, fix in outcomes
+    ]
+    lines.extend(
         f"- **{item['kind']}** · "
         f"[{item['repo']}#{item['number']}: {item['title']}]({item['url']})"
         f" — {iso_date(created)}"
         for _, item, created in selected
-    ]
+    )
     return (
         lines or ["_No evidence-rich external contributions identified yet._"],
-        {item["key"] for _, item, _ in selected},
+        {item["key"] for _, item, _ in selected} | {item["key"] for item, _, _ in outcomes},
     )
 
 

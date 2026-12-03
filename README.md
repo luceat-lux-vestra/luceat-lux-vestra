@@ -168,7 +168,7 @@ A living knowledge base of backend engineering, software architecture, distribut
 
 ### Notable Upstream Reports
 
-Automatically selected from public upstream issues and pull requests based on reproducibility, technical analysis, and empirical evidence; not manually pinned.
+Automatically selected from public upstream issues and pull requests: up to one recent verified upstream fix and three evidence-rich reports based on reproducibility, technical analysis, and empirical evidence; not manually pinned.
 
 <!-- OSS-NOTABLE:START -->
 - **Issue** · [JetBrains/jcef#47: \[remote\] RemoteClient.dispose() skips process-global MessageRouter config cleanup](https://github.com/JetBrains/jcef/issues/47) — 2026-10-22
