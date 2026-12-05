@@ -180,10 +180,10 @@ Automatically selected from public upstream issues and pull requests: up to one 
 ### Recent Contributions
 
 <!-- OSS-CONTRIBUTIONS:START -->
+- **PR · Commented** · [usebruno/bruno-vscode#126: Fix: proxy settings not working — use proxy agents, parse system env vars, remove hardcoded defaults](https://github.com/usebruno/bruno-vscode/pull/126) — 2026-12-05
 - **Issue** · [zen-browser/desktop#9487: user fault. not an issue.](https://github.com/zen-browser/desktop/issues/9487) — 2026-12-01
 - **Issue · Commented** · [zen-browser/desktop#11230: Keep crashing on Windows 11, it starts with the version 1.17.3b](https://github.com/zen-browser/desktop/issues/11230) — 2026-12-01
 - **Issue** · [gateixeira/live-actions#28: Missed workflow_run completion can leave runs permanently in_progress](https://github.com/gateixeira/live-actions/issues/28) — 2026-11-21
-- **Issue** · [yuin/rushdown#2: Safe Index/Segment APIs can invoke UB through unchecked string slicing](https://github.com/yuin/rushdown/issues/2) — 2026-11-21
 - **Commented on Issue** · [usebruno/bruno#8576: System Proxy (PAC) mode is ~2s slower per request due to myIpAddress() calling out to 8.8.8.8:53](https://github.com/usebruno/bruno/issues/8576) — 2026-09-15
 - **Commented on Issue** · [spring-projects/spring-tools#1889: \[Question\] Any plans to support Zed editor?](https://github.com/spring-projects/spring-tools/issues/1889) — 2026-09-02
 <!-- OSS-CONTRIBUTIONS:END -->
