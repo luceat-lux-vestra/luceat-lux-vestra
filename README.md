@@ -180,10 +180,10 @@ Automatically selected from public upstream issues and pull requests: up to one 
 ### Recent Contributions
 
 <!-- OSS-CONTRIBUTIONS:START -->
+- **PR · Commented · Reviewed · Review Comment** · [usebruno/bruno-vscode#126: Fix: proxy settings not working — use proxy agents, parse system env vars, remove hardcoded defaults](https://github.com/usebruno/bruno-vscode/pull/126) — 2026-12-13
+- **Issue** · [gateixeira/live-actions#32: Preserve workflow dashboard state during live refreshes](https://github.com/gateixeira/live-actions/issues/32) — 2026-12-13
 - **PR** · [gateixeira/live-actions#31: Support provider-neutral external checks and commit statuses](https://github.com/gateixeira/live-actions/pull/31) — 2026-12-12
 - **PR** · [gateixeira/live-actions#30: Fix missed workflow run completion with optional reconciliation](https://github.com/gateixeira/live-actions/pull/30) — 2026-12-11
-- **Issue** · [gateixeira/live-actions#29: Support external CI, code review and quality checks via GitHub Checks and commit statuses](https://github.com/gateixeira/live-actions/issues/29) — 2026-12-11
-- **PR · Commented · Reviewed · Review Comment** · [usebruno/bruno-vscode#126: Fix: proxy settings not working — use proxy agents, parse system env vars, remove hardcoded defaults](https://github.com/usebruno/bruno-vscode/pull/126) — 2026-12-10
 - **Commented on Issue** · [usebruno/bruno#8576: System Proxy (PAC) mode is ~2s slower per request due to myIpAddress() calling out to 8.8.8.8:53](https://github.com/usebruno/bruno/issues/8576) — 2026-09-15
 - **Commented on Issue** · [spring-projects/spring-tools#1889: \[Question\] Any plans to support Zed editor?](https://github.com/spring-projects/spring-tools/issues/1889) — 2026-09-02
 <!-- OSS-CONTRIBUTIONS:END -->
