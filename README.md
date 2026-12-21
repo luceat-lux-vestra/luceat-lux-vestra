@@ -69,7 +69,6 @@ Spring Boot language intelligence for Zed, integrating Spring Tools with Zed's n
 <a href="https://github.com/luceat-lux-vestra/oxide-batch/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/luceat-lux-vestra/oxide-batch/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
 <a href="https://github.com/luceat-lux-vestra/oxide-batch/stargazers"><img src="https://img.shields.io/github/stars/luceat-lux-vestra/oxide-batch?style=flat-square&label=Stars" alt="GitHub Stars" /></a>
 <a href="https://crates.io/crates/oxide-batch"><img src="https://img.shields.io/crates/v/oxide-batch?style=flat-square&label=crates.io" alt="crates.io" /></a>
-<a href="https://crates.io/crates/oxide-batch"><img src="https://img.shields.io/crates/d/oxide-batch?style=flat-square&label=downloads" alt="crates.io downloads" /></a>
 
 A framework for reliable, restartable batch processing built around durable execution semantics, explicit transaction boundaries, recovery, and evidence-driven compatibility.
 
