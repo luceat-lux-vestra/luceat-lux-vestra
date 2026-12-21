@@ -26,9 +26,9 @@ and I still enjoy understanding how software works beyond my primary stack.
 **Also Building With**
 
 <img src="https://img.shields.io/badge/AI_Agents-555555?style=flat-square" alt="AI Agents" />
-<img src="https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
-<img src="https://img.shields.io/badge/Swift-FA7343?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
-<img src="https://img.shields.io/badge/Haskell-5D4F85?style=flat-square&logo=haskell&logoColor=white" alt="Haskell" />
+<img src="https://img.shields.io/badge/Rust-555555?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
+<img src="https://img.shields.io/badge/Swift-555555?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
+<img src="https://img.shields.io/badge/Haskell-555555?style=flat-square&logo=haskell&logoColor=white" alt="Haskell" />
 
 <br /><br />
 
