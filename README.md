@@ -33,7 +33,7 @@ and I still enjoy understanding how software works beyond my primary stack.
 <br /><br />
 
 <a href="https://blog.ox0.uk"><img src="https://img.shields.io/badge/Blog-blog.ox0.uk-555555?style=flat-square" alt="Blog" /></a>
-<a href="mailto:heathkimdev@gmail.com"><img src="https://img.shields.io/badge/Email-heathkimdev%40gmail.com-555555?style=flat-square" alt="Email" /></a>
+<a href="mailto:hi@ox0.uk"><img src="https://img.shields.io/badge/Email-hi%40ox0.uk-555555?style=flat-square" alt="Email: hi@ox0.uk" /></a>
 
 <a href="https://buymeacoffee.com/luceat.lux.vestra"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" width="150" /></a>
 
