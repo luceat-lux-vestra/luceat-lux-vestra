@@ -33,6 +33,8 @@ and I still enjoy understanding how software works beyond my primary stack.
 <a href="https://blog.ox0.uk"><img src="https://img.shields.io/badge/Blog-blog.ox0.uk-555555?style=flat-square" alt="Blog" /></a>
 <a href="mailto:heathkimdev@gmail.com"><img src="https://img.shields.io/badge/Email-heathkimdev%40gmail.com-555555?style=flat-square" alt="Email" /></a>
 
+<a href="https://buymeacoffee.com/luceat.lux.vestra">Buy Me a Coffee</a>
+
 </div>
 
 ---
@@ -206,5 +208,3 @@ Automatically selected from public upstream issues and pull requests: up to one 
 </picture>
 
 </div>
-
-[Support my open-source work](https://buymeacoffee.com/luceat.lux.vestra)
