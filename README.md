@@ -160,11 +160,11 @@ A living knowledge base of backend engineering, software architecture, distribut
 ### Recent Publications
 
 <!-- LATEST-WRITING:START -->
+- [Ten Hard Problems, Two Very Different Coding Styles](https://blog.ox0.uk/muse-glimmer-1-5-sol-hard-coding-deathmatch-en/) — 2026-12-23
 - [Are Custom Rust Allocators Actually Faster? — An OxideBatch Workload Benchmark](https://blog.ox0.uk/rust-custom-allocators-oxidebatch-benchmark-en/) — 2026-11-22
 - [GitHub Actions CI Optimization — Measure What You Actually Reduce](https://blog.ox0.uk/github-actions-ci-optimization-measure-what-matters-en/) — 2026-11-14
 - [Testing a Technology Radar Vol.35 Question with Mutation Testing](https://blog.ox0.uk/technology-radar-vol35-measured-mutation-testing-en/) — 2026-11-07
 - [Is RequestScopeBean an Alternative, or Just Another Global State?](https://blog.ox0.uk/request-scope-bean-context-boundary-en/) — 2026-09-19
-- [Spring Boot development works in Zed now](https://blog.ox0.uk/zed-spring-tools/) — 2026-07-26
 <!-- LATEST-WRITING:END -->
 
 ---
