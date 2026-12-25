@@ -160,11 +160,11 @@ A living knowledge base of backend engineering, software architecture, distribut
 ### Recent Publications
 
 <!-- LATEST-WRITING:START -->
+- [Local LLM benchmark bonus 4: reading documentation versus actually building software](https://blog.ox0.uk/local-llm-benchmark-bonus-4-rust-feedback-context7-en/) — 2026-12-25
 - [Local LLM benchmark bonus 3: does changing Rust to Java change batch framework design and implementation?](https://blog.ox0.uk/local-llm-benchmark-bonus-3-java-batch-design-en/) — 2026-12-24
 - [Local LLM Coding Benchmark, Bonus 2: Designing and Implementing a Rust Batch Framework](https://blog.ox0.uk/local-llm-benchmark-bonus-2-rust-batch-design-en/) — 2026-12-24
 - [Ten Hard Problems, Two Very Different Coding Styles](https://blog.ox0.uk/muse-glimmer-1-5-sol-hard-coding-deathmatch-en/) — 2026-12-23
 - [Are Custom Rust Allocators Actually Faster? — An OxideBatch Workload Benchmark](https://blog.ox0.uk/rust-custom-allocators-oxidebatch-benchmark-en/) — 2026-11-22
-- [GitHub Actions CI Optimization — Measure What You Actually Reduce](https://blog.ox0.uk/github-actions-ci-optimization-measure-what-matters-en/) — 2026-11-14
 <!-- LATEST-WRITING:END -->
 
 ---
