@@ -1,0 +1,224 @@
+import contextlib
+import io
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts import publish_profile_refresh as refresh
+
+SHA = "a" * 40
+OTHER = "b" * 40
+BRANCH = "automation/profile-refresh-41-1"
+
+
+def pr(number=25, branch="docs/profile", managed=False):
+    return {
+        "number": number, "state": "open", "title": refresh.TITLE if managed else "Human work",
+        "user": {"login": refresh.BOT_NAME if managed else "owner"},
+        "body": refresh.MARKER if managed else "",
+        "head": {"ref": branch, "repo": {"full_name": refresh.REPOSITORY}, "sha": SHA},
+        "base": {"ref": "main"},
+    }
+
+
+class WorkflowContractTests(unittest.TestCase):
+    def test_every_generated_path_triggers_pull_request_validation_not_recursive_push(self):
+        workflow = Path(".github/workflows/update-profile.yml").read_text()
+        pull_request, push = workflow.split("  pull_request:\n", 1)[1].split("  push:\n", 1)
+        for path in refresh.GENERATED:
+            self.assertIn(f'      - "{path}"', pull_request)
+            self.assertNotIn(f'      - "{path}"', push)
+        self.assertIn("vars.PROFILE_REFRESH_PR_ENABLED == 'true'", push)
+        self.assertIn("github.ref == 'refs/heads/main'", push)
+
+
+class PreflightTests(unittest.TestCase):
+    def check(self, pulls, files, bases=(SHA, SHA)):
+        with patch.object(refresh, "current_main", side_effect=bases), \
+                patch.object(refresh, "paginated", return_value=iter(pulls)), \
+                patch.object(refresh, "changed_pr_paths", side_effect=lambda p: files[p["number"]]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return refresh.preflight(SHA)
+
+    def test_human_readme_overlap_defers(self):
+        self.assertFalse(self.check([pr()], {25: {"README.md"}}))
+
+    def test_unrelated_pr_permits(self):
+        self.assertTrue(self.check([pr()], {25: {".github/dependabot.yml"}}))
+
+    def test_managed_pr_remains_immutable(self):
+        self.assertFalse(self.check([pr(branch=BRANCH, managed=True)], {25: {"README.md"}}))
+
+    def test_reserved_branch_without_bot_marker_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "unverified ownership"):
+            self.check([pr(branch=BRANCH)], {25: {"README.md"}})
+
+    def test_managed_pr_with_unrelated_change_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "unexpected paths"):
+            self.check([pr(branch=BRANCH, managed=True)], {25: {"LICENSE"}})
+
+    def test_two_open_managed_prs_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "Multiple managed"):
+            self.check([pr(branch=BRANCH, managed=True), pr(26, "automation/profile-refresh-42-1", True)],
+                       {25: {"README.md"}, 26: {"README.md"}})
+
+    def test_main_advanced_before_or_during_guard(self):
+        self.assertFalse(self.check([], {}, (OTHER,)))
+        self.assertFalse(self.check([], {}, (SHA, OTHER)))
+
+    def test_pagination_bounded_and_complete(self):
+        with patch.object(refresh, "api", side_effect=[[{}] * 100, [{}]]) as api:
+            self.assertEqual(len(list(refresh.paginated("repos/example/pulls?state=open"))), 101)
+            self.assertTrue(api.call_args_list[1].args[0].endswith("&per_page=100&page=2"))
+        with patch.object(refresh, "MAX_PAGES", 2), patch.object(refresh, "api", return_value=[{}] * 100):
+            with self.assertRaisesRegex(RuntimeError, "pagination limit"):
+                list(refresh.paginated("repos/example/pulls"))
+
+    def test_file_rename_source_overlap_and_head_drift(self):
+        original = pr()
+        detail = {**original, "changed_files": 1}
+        with patch.object(refresh, "api", side_effect=[detail, detail]), \
+                patch.object(refresh, "paginated", return_value=iter([{
+                    "filename": "renamed.md", "previous_filename": "README.md", "status": "renamed",
+                }])):
+            self.assertEqual(refresh.changed_pr_paths(original), {"renamed.md", "README.md"})
+        changed = {**detail, "head": {**detail["head"], "sha": OTHER}}
+        with patch.object(refresh, "api", side_effect=[detail, changed]), \
+                patch.object(refresh, "paginated", return_value=iter([{"filename": "README.md", "status": "modified"}])):
+            with self.assertRaisesRegex(RuntimeError, "changed during inspection"):
+                refresh.changed_pr_paths(original)
+        with patch.object(refresh, "api", side_effect=[detail, detail]), \
+                patch.object(refresh, "paginated", return_value=iter([])):
+            with self.assertRaisesRegex(RuntimeError, "changed during inspection"):
+                refresh.changed_pr_paths(original)
+
+
+class LocalGitTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.previous = Path.cwd()
+        self.addCleanup(os.chdir, self.previous)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        os.chdir(self.repo)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "test@example.invalid")
+        self.readme = "\n".join(
+            ["Unmanaged intro"] + [
+                f"<!-- {s}:START -->\nold\n<!-- {s}:END -->" for s in refresh.SECTIONS
+            ] + ["Unmanaged end", ""]
+        )
+        Path("README.md").write_text(self.readme)
+        Path("assets").mkdir()
+        Path("assets/github-stats-light.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+        Path("unrelated.txt").write_text("preserve")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD").strip()
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL)
+
+    def test_unchanged_empty(self):
+        self.assertEqual(refresh.changed_generated_files(), [])
+
+    def test_generated_only_and_outside_readme_rejected(self):
+        Path("README.md").write_text(self.readme.replace("old", "new"))
+        Path("assets/github-stats-light.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>')
+        self.assertEqual(refresh.changed_generated_files(), ["README.md", "assets/github-stats-light.svg"])
+        Path("README.md").write_text(self.readme.replace("Unmanaged intro", "changed"))
+        with self.assertRaisesRegex(RuntimeError, "Unmanaged README"):
+            refresh.changed_generated_files()
+
+    def test_duplicate_or_nested_later_markers_are_not_hidden_by_earlier_removal(self):
+        original = self.readme.encode()
+        duplicate = original.replace(b"<!-- SELECTED-WORK:START -->",
+                                     b"<!-- SELECTED-WORK:START -->\n<!-- LATEST-WRITING:START -->")
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous README"):
+            refresh.readme_skeleton(duplicate)
+        nested = original.replace(b"<!-- LATEST-WRITING:START -->", b"").replace(b"<!-- LATEST-WRITING:END -->", b"")
+        nested = nested.replace(b"<!-- SELECTED-WORK:START -->",
+                                b"<!-- SELECTED-WORK:START -->\n<!-- LATEST-WRITING:START -->")
+        nested = nested.replace(b"<!-- SELECTED-WORK:END -->",
+                                b"<!-- LATEST-WRITING:END -->\n<!-- SELECTED-WORK:END -->")
+        with self.assertRaisesRegex(RuntimeError, "Reordered README"):
+            refresh.readme_skeleton(nested)
+
+    def test_ambiguous_markers_untracked_mode_deletion_and_bad_svg(self):
+        Path("README.md").write_text(self.readme + "<!-- SELECTED-WORK:START -->")
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+            refresh.changed_generated_files()
+        Path("README.md").write_text(self.readme)
+        Path("new.txt").write_text("unexpected")
+        with self.assertRaisesRegex(RuntimeError, "change type"):
+            refresh.changed_generated_files()
+        Path("new.txt").unlink()
+        Path("unrelated.txt").chmod(0o755)
+        with self.assertRaisesRegex(RuntimeError, "mode or type"):
+            refresh.changed_generated_files()
+        Path("unrelated.txt").chmod(0o644)
+        Path("assets/github-stats-light.svg").write_text("<html/>")
+        with self.assertRaisesRegex(RuntimeError, "Invalid SVG"):
+            refresh.changed_generated_files()
+        Path("assets/github-stats-light.svg").unlink()
+        with self.assertRaisesRegex(RuntimeError, "Unexpected"):
+            refresh.changed_generated_files()
+
+    def test_real_new_branch_push_only_and_pr_creation(self):
+        bare = self.root / "remote.git"
+        self.git("init", "-q", "--bare", str(bare))
+        self.git("remote", "add", "origin", str(bare))
+        self.git("push", "-q", "origin", "main")
+        Path("README.md").write_text(self.readme.replace("old", "new"))
+
+        def create_pr(path, *args):
+            self.assertEqual(path, f"repos/{refresh.REPOSITORY}/pulls")
+            self.assertIn("--method", args)
+            self.assertIn("POST", args)
+            self.assertIn("base=main", args)
+            self.assertIn(f"head={BRANCH}", args)
+            data = pr(branch=BRANCH, managed=True)
+            data["head"]["sha"] = self.git("rev-parse", "HEAD").strip()
+            return data
+
+        with patch.object(refresh, "preflight", return_value=True), patch.object(refresh, "api", side_effect=create_pr):
+            refresh.publish(self.base, refresh.changed_generated_files(), BRANCH)
+        candidate = self.git("rev-parse", "HEAD").strip()
+        self.assertNotEqual(candidate, self.base)
+        main = self.git("--git-dir", str(bare), "rev-parse", "refs/heads/main").strip()
+        managed = self.git("--git-dir", str(bare), "rev-parse", f"refs/heads/{BRANCH}").strip()
+        self.assertEqual(main, self.base)
+        self.assertEqual(managed, candidate)
+        self.assertEqual(self.git("diff", "--name-only", self.base, candidate).strip(), "README.md")
+        # A different candidate cannot reuse the existing ref even when it is
+        # a descendant and a normal push would fast-forward the remote.
+        Path("README.md").write_text(self.readme.replace("old", "later"))
+        self.git("add", "README.md")
+        self.git("commit", "-qm", "second")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("push", f"--force-with-lease=refs/heads/{BRANCH}:", "origin", f"HEAD:refs/heads/{BRANCH}")
+        self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", f"refs/heads/{BRANCH}").strip(), candidate)
+
+    def test_entrypoint_defers_and_noop_without_publication(self):
+        env = {"GITHUB_REPOSITORY": refresh.REPOSITORY, "GITHUB_REF": refresh.BASE_REF,
+               "GITHUB_SHA": self.base, "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "1"}
+        with patch.dict(os.environ, env), patch.object(refresh, "preflight", return_value=False), \
+                patch.object(refresh, "run") as run, patch.object(refresh, "publish") as publish:
+            refresh.main()
+            run.assert_not_called()
+            publish.assert_not_called()
+        with patch.dict(os.environ, env), patch.object(refresh, "preflight", return_value=True), \
+                patch.object(refresh, "run") as run, patch.object(refresh, "publish") as publish:
+            refresh.main()
+            self.assertEqual(run.call_count, 3)
+            publish.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

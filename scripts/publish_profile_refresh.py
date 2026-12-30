@@ -1,0 +1,265 @@
+"""Generate profile-only changes and open one ordinary PR from trusted main."""
+import json
+import os
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+REPOSITORY = "luceat-lux-vestra/luceat-lux-vestra"
+BASE_REF = "refs/heads/main"
+BRANCH_PREFIX = "automation/profile-refresh-"
+BRANCH_PATTERN = re.compile(r"automation/profile-refresh-[1-9][0-9]*-[1-9][0-9]*")
+MARKER = "<!-- managed-profile-refresh:v1 -->"
+TITLE = "chore: refresh profile activity"
+BOT_NAME = "github-actions[bot]"
+BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+GENERATED = frozenset({
+    "README.md",
+    "assets/github-contributions-dark.svg",
+    "assets/github-contributions-light.svg",
+    "assets/github-overview-dark.svg",
+    "assets/github-overview-light.svg",
+    "assets/github-stats-dark.svg",
+    "assets/github-stats-light.svg",
+})
+SECTIONS = ("SELECTED-WORK", "LATEST-WRITING", "OSS-NOTABLE", "OSS-CONTRIBUTIONS")
+PAGE_SIZE = 100
+MAX_PAGES = 30  # GitHub's pull-request files endpoint returns at most 3000.
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def run(*args):
+    subprocess.run(args, check=True)
+
+
+def api(path, *args):
+    result = subprocess.check_output(["gh", "api", path, *args])
+    return json.loads(result)
+
+
+def paginated(path):
+    """Bounded complete pagination, rejecting an unproven last page."""
+    separator = "&" if "?" in path else "?"
+    for page in range(1, MAX_PAGES + 1):
+        rows = api(f"{path}{separator}per_page={PAGE_SIZE}&page={page}")
+        require(isinstance(rows, list) and len(rows) <= PAGE_SIZE, "Invalid API page")
+        yield from rows
+        if len(rows) < PAGE_SIZE:
+            return
+    raise RuntimeError("API pagination limit reached; do not assume complete inventory")
+
+
+def current_main():
+    result = api(f"repos/{REPOSITORY}/git/ref/heads/main")
+    require(result.get("ref") == BASE_REF, "Invalid main ref response")
+    sha = result.get("object", {}).get("sha")
+    require(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha), "Invalid main SHA")
+    return sha
+
+
+def pr_shape(pr):
+    """Reject ambiguous reserved-namespace ownership, not just its branch name."""
+    head = pr.get("head") or {}
+    ref = head.get("ref")
+    if not isinstance(ref, str) or not ref.startswith(BRANCH_PREFIX):
+        return False
+    require(
+        BRANCH_PATTERN.fullmatch(ref)
+        and (head.get("repo") or {}).get("full_name") == REPOSITORY
+        and (pr.get("user") or {}).get("login") == BOT_NAME
+        and (pr.get("body") or "").splitlines()[:1] == [MARKER]
+        and pr.get("title") == TITLE,
+        "Reserved refresh branch has unverified ownership; do not alter it",
+    )
+    return True
+
+
+def changed_pr_paths(pr):
+    number = pr["number"]
+    # Inspect all changed names, including rename sources, before any write.
+    seen = set()
+    detail = api(f"repos/{REPOSITORY}/pulls/{number}")
+    count = detail.get("changed_files")
+    require(type(count) is int and 0 <= count < PAGE_SIZE * MAX_PAGES, "Unknown PR file count")
+    sha = (detail.get("head") or {}).get("sha")
+    require(
+        isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
+        and sha == (pr.get("head") or {}).get("sha")
+        and detail.get("state") == "open" and (detail.get("base") or {}).get("ref") == "main",
+        "PR changed during inventory inspection",
+    )
+    affected = set()
+    for row in paginated(f"repos/{REPOSITORY}/pulls/{number}/files"):
+        name = row.get("filename")
+        require(isinstance(name, str) and name and name not in seen, "Invalid PR file inventory")
+        seen.add(name)
+        affected.add(name)
+        previous = row.get("previous_filename")
+        if row.get("status") == "renamed":
+            require(isinstance(previous, str) and previous, "Missing rename source")
+        if previous is not None:
+            require(isinstance(previous, str) and previous, "Invalid rename source")
+            affected.add(previous)
+    after = api(f"repos/{REPOSITORY}/pulls/{number}")
+    require(
+        len(seen) == count
+        and after.get("state") == "open"
+        and (after.get("head") or {}).get("sha") == sha
+        and after.get("changed_files") == count
+        and (after.get("base") or {}).get("ref") == "main",
+        "PR changed during inspection; defer refresh",
+    )
+    return affected
+
+
+def preflight(base):
+    """Preserve main and pending review heads; stop on human overlap."""
+    if current_main() != base:
+        print("Profile refresh deferred: main advanced.")
+        return False
+    managed = []
+    human = []
+    seen = set()
+    for pr in paginated(f"repos/{REPOSITORY}/pulls?state=open&base=main"):
+        number = pr.get("number")
+        require(
+            type(number) is int and number > 0 and number not in seen
+            and pr.get("state") == "open" and (pr.get("base") or {}).get("ref") == "main",
+            "Invalid open PR inventory",
+        )
+        seen.add(number)
+        paths = changed_pr_paths(pr)
+        if pr_shape(pr):
+            require(paths and paths <= GENERATED, "Managed PR changed unexpected paths; inspect before continuing")
+            managed.append(number)
+        elif paths & GENERATED:
+            human.append(number)
+    require(len(managed) <= 1, "Multiple managed refresh PRs; inspect before continuing")
+    if managed:
+        print(f"Profile refresh deferred: managed PR #{managed[0]} already open.")
+        return False
+    if human:
+        print("Profile refresh deferred: overlapping PR(s) " + ", ".join(f"#{n}" for n in human))
+        return False
+    if current_main() != base:
+        print("Profile refresh deferred: main advanced during PR inspection.")
+        return False
+    return True
+
+
+def readme_skeleton(data):
+    """Remove only the four exact managed regions; preserve every other byte."""
+    ranges = []
+    previous_end = 0
+    # Validate every marker against the original bytes before removing any
+    # region, so a duplicate nested in an earlier managed region cannot hide.
+    for name in SECTIONS:
+        start = f"<!-- {name}:START -->".encode()
+        end = f"<!-- {name}:END -->".encode()
+        require(data.count(start) == data.count(end) == 1, "Ambiguous README section")
+        begin = data.index(start)
+        finish = data.index(end)
+        require(previous_end <= begin and begin + len(start) <= finish, "Reordered README section")
+        ranges.append((begin + len(start), finish))
+        previous_end = finish + len(end)
+    for begin, finish in reversed(ranges):
+        data = data[:begin] + data[finish:]
+    return data
+
+
+def changed_generated_files():
+    raw = git("status", "--porcelain=v1", "-z", "--untracked-files=all")
+    require(not git("diff", "--summary"), "Unexpected file mode or type change")
+    paths = set()
+    for record in raw.split(b"\0"):
+        if not record:
+            continue
+        require(record[:3] == b" M ", "Unexpected generated change type")
+        path = record[3:].decode("utf-8")
+        require(path in GENERATED and path not in paths, "Unexpected generated path")
+        file = Path(path)
+        require(file.is_file() and not file.is_symlink(), "Generated file is not regular")
+        paths.add(path)
+    if "README.md" in paths:
+        require(
+            readme_skeleton(git("show", "HEAD:README.md")) == readme_skeleton(Path("README.md").read_bytes()),
+            "Unmanaged README content changed",
+        )
+    for path in paths - {"README.md"}:
+        require(ET.parse(path).getroot().tag == "{http://www.w3.org/2000/svg}svg", "Invalid SVG")
+    return sorted(paths)
+
+
+def publish(base, paths, branch):
+    require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
+    require(paths and set(paths) <= GENERATED, "Invalid publication paths")
+    # Create a fresh branch only; never modify main or an existing review HEAD.
+    run("git", "switch", "-c", branch)
+    run("git", "add", "--", *paths)
+    require(
+        git("diff", "--cached", "--name-only", "-z").split(b"\0")[:-1]
+        == [path.encode() for path in paths],
+        "Staged path inventory mismatch",
+    )
+    run("git", "diff", "--cached", "--check")
+    run("git", "-c", f"user.name={BOT_NAME}", "-c", f"user.email={BOT_EMAIL}",
+        "commit", "-m", TITLE)
+    head = git("rev-parse", "HEAD").decode().strip()
+    require(git("rev-parse", "HEAD^").decode().strip() == base, "Generated commit base changed")
+    if not preflight(base):
+        return
+    # An empty expected value means the remote ref MUST NOT exist. It does
+    # not permit rewriting any existing branch, including one from this job.
+    ref = f"refs/heads/{branch}"
+    run("git", "push", f"--force-with-lease={ref}:", "origin", f"{head}:{ref}")
+    if not preflight(base):
+        print("Generated branch retained without a PR after a concurrent change.")
+        return
+    result = api(
+        f"repos/{REPOSITORY}/pulls", "--method", "POST",
+        "-f", f"title={TITLE}", "-f", f"head={branch}", "-f", "base=main",
+        "-f", f"body={MARKER}\nGenerated README sections and profile SVGs only. Ordinary review and merge required.",
+    )
+    require(
+        result.get("state") == "open" and pr_shape(result)
+        and (result.get("head") or {}).get("sha") == head
+        and (result.get("base") or {}).get("ref") == "main",
+        "Created PR did not match expected generated branch",
+    )
+    print(f"Generated profile refresh PR #{result['number']} opened; ordinary review required.")
+
+
+def main():
+    require(os.environ.get("GITHUB_REPOSITORY") == REPOSITORY, "Unexpected repository")
+    require(os.environ.get("GITHUB_REF") == BASE_REF, "Refresh only from main")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    branch = f"{BRANCH_PREFIX}{run_id}-{attempt}"
+    require(BRANCH_PATTERN.fullmatch(branch), "Invalid hosted run identity")
+    base = git("rev-parse", "HEAD").decode().strip()
+    require(base == os.environ.get("GITHUB_SHA"), "Checkout does not match triggering commit")
+    require(not git("status", "--porcelain=v1", "-z", "--untracked-files=all"), "Dirty checkout")
+    if not preflight(base):
+        return
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    for script in ("update_selected_work.py", "update_profile.py", "render_github_overview.py"):
+        run(sys.executable, f"scripts/{script}")
+    paths = changed_generated_files()
+    if not paths:
+        print("Profile content is already current.")
+        return
+    publish(base, paths, branch)
+
+
+if __name__ == "__main__":
+    main()
