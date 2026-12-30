@@ -12,12 +12,13 @@ from scripts import publish_profile_refresh as refresh
 SHA = "a" * 40
 OTHER = "b" * 40
 BRANCH = "automation/profile-refresh-41-1"
+DUMMY_PAT = "github_pat_INERT_TEST_FIXTURE"
 
 
 def pr(number=25, branch="docs/profile", managed=False):
     return {
         "number": number, "state": "open", "title": refresh.TITLE if managed else "Human work",
-        "user": {"login": refresh.BOT_NAME if managed else "owner"},
+        "user": {"login": refresh.OWNER if managed else "owner"},
         "body": refresh.MARKER if managed else "",
         "head": {"ref": branch, "repo": {"full_name": refresh.REPOSITORY}, "sha": SHA},
         "base": {"ref": "main"},
@@ -33,6 +34,9 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertNotIn(f'      - "{path}"', push)
         self.assertIn("vars.PROFILE_REFRESH_PR_ENABLED == 'true'", push)
         self.assertIn("github.ref == 'refs/heads/main'", push)
+        self.assertIn("pull-requests: read", push)
+        self.assertNotIn("pull-requests: write", push)
+        self.assertIn("PROFILE_REFRESH_PR_TOKEN: ${{ secrets.PROFILE_REFRESH_PR_TOKEN }}", push)
 
 
 class PreflightTests(unittest.TestCase):
@@ -64,6 +68,16 @@ class PreflightTests(unittest.TestCase):
         fork["head"]["repo"] = None
         with self.assertRaisesRegex(RuntimeError, "unknown repository ownership"):
             self.check([fork], {25: {"LICENSE"}})
+
+    def test_pat_human_actor_requires_managed_marker_and_local_reserved_ref(self):
+        managed = pr(branch=BRANCH, managed=True)
+        self.assertTrue(refresh.pr_shape(managed))
+        managed["user"]["login"] = refresh.BOT_NAME  # unproven legacy identity
+        with self.assertRaisesRegex(RuntimeError, "unverified ownership"):
+            refresh.pr_shape(managed)
+        human = pr(branch="docs/profile")
+        human["user"]["login"] = refresh.OWNER
+        self.assertFalse(refresh.pr_shape(human))
 
     def test_managed_pr_with_unrelated_change_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "unexpected paths"):
@@ -105,6 +119,30 @@ class PreflightTests(unittest.TestCase):
                 refresh.changed_pr_paths(original)
 
 
+class PatScopeTests(unittest.TestCase):
+    def test_pat_identity_fixed_host_login_only_and_no_native_fallback(self):
+        with patch.dict(os.environ, {"GH_TOKEN": "native-fixture", "GITHUB_TOKEN": "native-fixture",
+                                     refresh.PAT_SECRET: DUMMY_PAT, "GH_DEBUG": "api", "GH_HOST": "example.invalid"}):
+            with patch.object(refresh.subprocess, "check_output", return_value=(refresh.OWNER.upper() + "\n").encode()) as call:
+                refresh.verify_pat_owner(DUMMY_PAT)
+                call.assert_called_once()
+                self.assertEqual(call.call_args.args[0],
+                                 ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"])
+                env = call.call_args.kwargs["env"]
+                self.assertEqual(env["GH_TOKEN"], DUMMY_PAT)
+                for name in ("GITHUB_TOKEN", refresh.PAT_SECRET, "GH_DEBUG", "GH_HOST"):
+                    self.assertNotIn(name, env)
+                self.assertEqual(os.environ["GH_TOKEN"], "native-fixture")
+        with patch.object(refresh.subprocess, "check_output", return_value=b"unrelated-owner\n"):
+            with self.assertRaisesRegex(RuntimeError, "expected account"):
+                refresh.verify_pat_owner(DUMMY_PAT)
+        with patch.object(refresh.subprocess, "check_output") as call:
+            for bad in ("", "ghp_classic", "github_pat_BAD TOKEN"):
+                with self.assertRaisesRegex(RuntimeError, "fine-grained"):
+                    refresh.verify_pat_owner(bad)
+            call.assert_not_called()
+
+
 class PrCreationReceiptTests(unittest.TestCase):
     def response(self, status, body=b"{}"):
         # Actual gh api --include format: status LF, headers CRLF.
@@ -112,13 +150,17 @@ class PrCreationReceiptTests(unittest.TestCase):
 
     def test_post_exact_args_and_created_receipt(self):
         with patch.object(refresh.subprocess, "check_output", return_value=self.response(201, b'{"number":41}')) as post:
-            self.assertEqual(refresh.create_profile_pr(BRANCH), {"number": 41})
+            self.assertEqual(refresh.create_profile_pr(BRANCH, DUMMY_PAT), {"number": 41})
             post.assert_called_once()
             argv = post.call_args.args[0]
-            self.assertEqual(argv[:6], ["gh", "api", "--include", f"repos/{refresh.REPOSITORY}/pulls", "--method", "POST"])
+            self.assertEqual(argv[:8], ["gh", "api", "--hostname", "github.com", "--include", f"repos/{refresh.REPOSITORY}/pulls", "--method", "POST"])
             self.assertIn("base=main", argv)
             self.assertIn(f"head={BRANCH}", argv)
             self.assertIn(f"title={refresh.TITLE}", argv)
+            self.assertEqual(post.call_args.kwargs["env"]["GH_TOKEN"], DUMMY_PAT)
+            self.assertNotIn("GITHUB_TOKEN", post.call_args.kwargs["env"])
+            self.assertNotIn(refresh.PAT_SECRET, post.call_args.kwargs["env"])
+            self.assertNotIn(DUMMY_PAT, argv)
             self.assertTrue(any(a.startswith(f"body={refresh.MARKER}\n") for a in argv))
 
     def test_mixed_gh_header_format_and_uniform_supported_controls(self):
@@ -130,7 +172,7 @@ class PrCreationReceiptTests(unittest.TestCase):
                 with patch.object(refresh.subprocess, "check_output",
                                   side_effect=subprocess.CalledProcessError(1, "gh", output=data)):
                     with self.assertRaises(refresh.PrCreationRejected):
-                        refresh.create_profile_pr(BRANCH)
+                        refresh.create_profile_pr(BRANCH, DUMMY_PAT)
         malformed = b"HTTP/2.0 422 status\nContent-Type: application/json\nX-Other: valid\r\n\r\n" + body
         with self.assertRaises(RuntimeError):
             refresh.http_response(malformed)
@@ -149,7 +191,7 @@ class PrCreationReceiptTests(unittest.TestCase):
                 side_effect=subprocess.CalledProcessError(1, "gh", output=data),
             ):
                 with self.assertRaises(RuntimeError) as error:
-                    refresh.create_profile_pr(BRANCH)
+                    refresh.create_profile_pr(BRANCH, DUMMY_PAT)
                 self.assertNotIsInstance(error.exception, refresh.PrCreationRejected)
         for data in (
             b"HTTP/2.0 422 bad\x00reason\r\nContent-Type: application/json\r\n\r\n{\"message\":\"rejected\"}",
@@ -158,14 +200,14 @@ class PrCreationReceiptTests(unittest.TestCase):
             with patch.object(refresh.subprocess, "check_output",
                               side_effect=subprocess.CalledProcessError(1, "gh", output=data)):
                 with self.assertRaises(RuntimeError) as error:
-                    refresh.create_profile_pr(BRANCH)
+                    refresh.create_profile_pr(BRANCH, DUMMY_PAT)
                 self.assertNotIsInstance(error.exception, refresh.PrCreationRejected)
         for media in (b"application/json", b"application/json; charset=utf-8"):
             data = b"HTTP/2.0 403 status\r\nContent-Type: " + media + b'\r\n\r\n{"message":"rejected"}'
             with patch.object(refresh.subprocess, "check_output",
                               side_effect=subprocess.CalledProcessError(1, "gh", output=data)):
                 with self.assertRaises(refresh.PrCreationRejected):
-                    refresh.create_profile_pr(BRANCH)
+                    refresh.create_profile_pr(BRANCH, DUMMY_PAT)
 
     def test_nonstandard_and_ambiguous_json_rejection_is_uncertain(self):
         for body in (
@@ -179,7 +221,7 @@ class PrCreationReceiptTests(unittest.TestCase):
                 side_effect=subprocess.CalledProcessError(1, "gh", output=self.response(422, body)),
             ):
                 with self.assertRaises(RuntimeError) as error:
-                    refresh.create_profile_pr(BRANCH)
+                    refresh.create_profile_pr(BRANCH, DUMMY_PAT)
                 self.assertNotIsInstance(error.exception, refresh.PrCreationRejected)
 
     def test_only_explicit_documented_rejection_permits_cleanup(self):
@@ -189,14 +231,14 @@ class PrCreationReceiptTests(unittest.TestCase):
                 side_effect=subprocess.CalledProcessError(1, "gh", output=self.response(status, b'{"message":"rejected"}')),
             ):
                 with self.assertRaises(refresh.PrCreationRejected):
-                    refresh.create_profile_pr(BRANCH)
+                    refresh.create_profile_pr(BRANCH, DUMMY_PAT)
         for data in (b"", b"HTTP/2.0 422", self.response(500), self.response(201), self.response(422), self.response(403, b"not json")):
             with self.subTest(data=data), patch.object(
                 refresh.subprocess, "check_output",
                 side_effect=subprocess.CalledProcessError(1, "gh", output=data),
             ):
                 with self.assertRaises(RuntimeError) as error:
-                    refresh.create_profile_pr(BRANCH)
+                    refresh.create_profile_pr(BRANCH, DUMMY_PAT)
                 self.assertNotIsInstance(error.exception, refresh.PrCreationRejected)
 
 
@@ -306,16 +348,17 @@ class LocalGitTests(unittest.TestCase):
         self.git("push", "-q", "origin", "main")
         Path("README.md").write_text(self.readme.replace("old", "new"))
 
-        def create_pr(branch):
+        def create_pr(branch, token):
             self.assertEqual(branch, BRANCH)
+            self.assertEqual(token, DUMMY_PAT)
             data = pr(branch=BRANCH, managed=True)
             data["head"]["sha"] = self.git("rev-parse", "HEAD").strip()
             return data
 
         with patch.object(refresh, "preflight", return_value=True), \
                 patch.object(refresh, "create_profile_pr", side_effect=create_pr) as post:
-            refresh.publish(self.base, refresh.changed_generated_files(), BRANCH)
-            post.assert_called_once_with(BRANCH)
+            refresh.publish(self.base, refresh.changed_generated_files(), BRANCH, DUMMY_PAT)
+            post.assert_called_once_with(BRANCH, DUMMY_PAT)
         candidate = self.git("rev-parse", "HEAD").strip()
         self.assertNotEqual(candidate, self.base)
         main = self.git("--git-dir", str(bare), "rev-parse", "refs/heads/main").strip()
@@ -344,8 +387,8 @@ class LocalGitTests(unittest.TestCase):
                 patch.object(refresh, "create_profile_pr", side_effect=refresh.PrCreationRejected("HTTP 422")) as post, \
                 patch.object(refresh, "paginated", return_value=iter([])) as lookup:
             with self.assertRaises(refresh.PrCreationRejected):
-                refresh.publish(self.base, refresh.changed_generated_files(), BRANCH)
-            post.assert_called_once_with(BRANCH)
+                refresh.publish(self.base, refresh.changed_generated_files(), BRANCH, DUMMY_PAT)
+            post.assert_called_once_with(BRANCH, DUMMY_PAT)
             lookup.assert_called_once()
             query = lookup.call_args.args[0]
             self.assertIn("state=all", query)
@@ -365,7 +408,7 @@ class LocalGitTests(unittest.TestCase):
                 patch.object(refresh, "create_profile_pr", side_effect=RuntimeError("uncertain transport")), \
                 patch.object(refresh, "paginated") as lookup:
             with self.assertRaisesRegex(RuntimeError, "uncertain"):
-                refresh.publish(self.base, refresh.changed_generated_files(), BRANCH)
+                refresh.publish(self.base, refresh.changed_generated_files(), BRANCH, DUMMY_PAT)
             lookup.assert_not_called()
         original = self.git("rev-parse", "HEAD").strip()
         ref = f"refs/heads/{BRANCH}"
@@ -387,9 +430,36 @@ class LocalGitTests(unittest.TestCase):
         self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", ref).strip(), moved)
         self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", "refs/heads/main").strip(), self.base)
 
+    def test_entrypoint_pat_removed_before_children_and_wrong_owner_never_publishes(self):
+        env = {"GITHUB_REPOSITORY": refresh.REPOSITORY, "GITHUB_REF": refresh.BASE_REF,
+               "GITHUB_SHA": self.base, "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "1",
+               refresh.PAT_SECRET: DUMMY_PAT, "GH_TOKEN": "native-fixture", "GITHUB_TOKEN": "native-fixture"}
+        def check_native(*_args):
+            self.assertNotIn(refresh.PAT_SECRET, os.environ)
+            self.assertEqual(os.environ["GH_TOKEN"], "native-fixture")
+            self.assertEqual(os.environ["GITHUB_TOKEN"], "native-fixture")
+        with patch.dict(os.environ, env), patch.object(refresh, "preflight", side_effect=lambda *_: (check_native(), True)[1]), \
+                patch.object(refresh, "run", side_effect=check_native) as generators, \
+                patch.object(refresh, "changed_generated_files", return_value=["README.md"]), \
+                patch.object(refresh, "verify_pat_owner", side_effect=RuntimeError("wrong owner")) as identity, \
+                patch.object(refresh, "publish") as publish:
+            with self.assertRaisesRegex(RuntimeError, "wrong owner"):
+                refresh.main()
+            self.assertEqual(generators.call_count, 3)
+            identity.assert_called_once_with(DUMMY_PAT)
+            publish.assert_not_called()
+        with patch.dict(os.environ, env), patch.object(refresh, "preflight", return_value=True), \
+                patch.object(refresh, "run", side_effect=check_native), \
+                patch.object(refresh, "changed_generated_files", return_value=["README.md"]), \
+                patch.object(refresh, "verify_pat_owner") as identity, patch.object(refresh, "publish") as publish:
+            refresh.main()
+            identity.assert_called_once_with(DUMMY_PAT)
+            publish.assert_called_once_with(self.base, ["README.md"], BRANCH, DUMMY_PAT)
+
     def test_entrypoint_defers_and_noop_without_publication(self):
         env = {"GITHUB_REPOSITORY": refresh.REPOSITORY, "GITHUB_REF": refresh.BASE_REF,
-               "GITHUB_SHA": self.base, "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "1"}
+               "GITHUB_SHA": self.base, "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "1",
+               refresh.PAT_SECRET: DUMMY_PAT, "GH_TOKEN": "native-fixture", "GITHUB_TOKEN": "native-fixture"}
         with patch.dict(os.environ, env), patch.object(refresh, "preflight", return_value=False), \
                 patch.object(refresh, "run") as run, patch.object(refresh, "publish") as publish:
             refresh.main()

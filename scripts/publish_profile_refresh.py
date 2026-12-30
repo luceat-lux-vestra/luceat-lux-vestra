@@ -9,6 +9,8 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 REPOSITORY = "luceat-lux-vestra/luceat-lux-vestra"
+OWNER = REPOSITORY.split("/", 1)[0]
+PAT_SECRET = "PROFILE_REFRESH_PR_TOKEN"
 BASE_REF = "refs/heads/main"
 BRANCH_PREFIX = "automation/profile-refresh-"
 BRANCH_PATTERN = re.compile(r"automation/profile-refresh-[1-9][0-9]*-[1-9][0-9]*")
@@ -86,7 +88,7 @@ def pr_shape(pr):
         return False
     require(
         BRANCH_PATTERN.fullmatch(ref)
-        and (pr.get("user") or {}).get("login") == BOT_NAME
+        and (pr.get("user") or {}).get("login", "").lower() == OWNER.lower()
         and (pr.get("body") or "").splitlines()[:1] == [MARKER]
         and pr.get("title") == TITLE,
         "Reserved refresh branch has unverified ownership; do not alter it",
@@ -274,14 +276,45 @@ def strict_json(body):
     return json.loads(body.decode("utf-8"), parse_constant=reject_constant, object_pairs_hook=unique_object)
 
 
-def create_profile_pr(branch):
+def require_pat(token):
+    # Format is only a sanity check, not a claim about actual token permissions.
+    require(
+        token.startswith("github_pat_") and len(token) > len("github_pat_")
+        and not any(c.isspace() for c in token),
+        "Configure the repository-only fine-grained profile PR token",
+    )
+
+
+def pat_environment(token):
+    require_pat(token)
+    env = os.environ.copy()
+    # Only the fixed GitHub identity/PR commands receive the PAT. Git, the
+    # generators, inventory and cleanup keep the ordinary workflow token.
+    for key in ("GITHUB_TOKEN", PAT_SECRET, "GH_DEBUG", "GH_HOST"):
+        env.pop(key, None)
+    env["GH_TOKEN"] = token
+    return env
+
+
+def verify_pat_owner(token):
+    try:
+        login = subprocess.check_output(
+            ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
+            env=pat_environment(token), stderr=subprocess.PIPE,
+        ).decode("utf-8").strip()
+    except (subprocess.CalledProcessError, UnicodeDecodeError, OSError):
+        raise RuntimeError("Profile PR token identity could not be verified") from None
+    require(login.lower() == OWNER.lower(), "Profile PR token is not owned by the expected account")
+
+
+def create_profile_pr(branch, token):
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     try:
         output = subprocess.check_output(
-            ["gh", "api", "--include", f"repos/{REPOSITORY}/pulls", "--method", "POST",
+            ["gh", "api", "--hostname", "github.com", "--include", f"repos/{REPOSITORY}/pulls", "--method", "POST",
              "-f", f"title={TITLE}", "-f", f"head={branch}", "-f", "base=main",
              "-f", f"body={MARKER}\nGenerated README sections and profile SVGs only. Ordinary review and merge required."],
-            stderr=subprocess.PIPE,
+            env=pat_environment(token), stderr=subprocess.PIPE,
         )
     except subprocess.CalledProcessError as exc:
         # Only documented, explicit creation-rejection responses qualify for
@@ -303,8 +336,7 @@ def create_profile_pr(branch):
 def cleanup_rejected_branch(branch, head):
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     require(re.fullmatch(r"[0-9a-f]{40}", head), "Invalid generated head")
-    owner = REPOSITORY.split("/", 1)[0]
-    query = urlencode({"state": "all", "head": f"{owner}:{branch}"})
+    query = urlencode({"state": "all", "head": f"{OWNER}:{branch}"})
     # The original POST might have collided with an already-created PR.
     # A PR in ANY state, or an incomplete/error result, prevents deletion.
     for _ in paginated(f"repos/{REPOSITORY}/pulls?{query}"):
@@ -319,7 +351,7 @@ def cleanup_rejected_branch(branch, head):
     print("Removed this run's confirmed orphan branch after PR rejection.")
 
 
-def publish(base, paths, branch):
+def publish(base, paths, branch, token):
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     require(paths and set(paths) <= GENERATED, "Invalid publication paths")
     # Create a fresh branch only; never modify main or an existing review HEAD.
@@ -345,7 +377,7 @@ def publish(base, paths, branch):
         print("Generated branch retained without a PR after a concurrent change.")
         return
     try:
-        result = create_profile_pr(branch)
+        result = create_profile_pr(branch, token)
     except PrCreationRejected:
         try:
             cleanup_rejected_branch(branch, head)
@@ -362,6 +394,10 @@ def publish(base, paths, branch):
 
 
 def main():
+    # Remove the PAT before spawning ANY child process. Only the explicit
+    # identity/PR commands above receive it via a separate child environment.
+    token = os.environ.pop(PAT_SECRET, "")
+    require_pat(token)
     require(os.environ.get("GITHUB_REPOSITORY") == REPOSITORY, "Unexpected repository")
     require(os.environ.get("GITHUB_REF") == BASE_REF, "Refresh only from main")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
@@ -380,7 +416,8 @@ def main():
     if not paths:
         print("Profile content is already current.")
         return
-    publish(base, paths, branch)
+    verify_pat_owner(token)
+    publish(base, paths, branch, token)
 
 
 if __name__ == "__main__":
