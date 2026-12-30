@@ -105,6 +105,86 @@ class PreflightTests(unittest.TestCase):
                 refresh.changed_pr_paths(original)
 
 
+class PrCreationReceiptTests(unittest.TestCase):
+    def response(self, status, body=b"{}"):
+        return f"HTTP/2.0 {status} status\r\nContent-Type: application/json\r\n\r\n".encode() + body
+
+    def test_post_exact_args_and_created_receipt(self):
+        with patch.object(refresh.subprocess, "check_output", return_value=self.response(201, b'{"number":41}')) as post:
+            self.assertEqual(refresh.create_profile_pr(BRANCH), {"number": 41})
+            post.assert_called_once()
+            argv = post.call_args.args[0]
+            self.assertEqual(argv[:6], ["gh", "api", "--include", f"repos/{refresh.REPOSITORY}/pulls", "--method", "POST"])
+            self.assertIn("base=main", argv)
+            self.assertIn(f"head={BRANCH}", argv)
+            self.assertIn(f"title={refresh.TITLE}", argv)
+            self.assertTrue(any(a.startswith(f"body={refresh.MARKER}\n") for a in argv))
+
+    def test_rejection_requires_valid_unique_json_content_type(self):
+        for headers in (
+            b"Content-Type: text/html",
+            b"Malformed Header",
+            b"",
+            b"Content-Type: application/json\r\nContent-Type: text/html",
+            b"Content-Type: application/json; invalid",
+        ):
+            data = b"HTTP/2.0 422 status\r\n" + (headers + b"\r\n" if headers else b"") + b'\r\n{"message":"rejected"}'
+            with self.subTest(headers=headers), patch.object(
+                refresh.subprocess, "check_output",
+                side_effect=subprocess.CalledProcessError(1, "gh", output=data),
+            ):
+                with self.assertRaises(RuntimeError) as error:
+                    refresh.create_profile_pr(BRANCH)
+                self.assertNotIsInstance(error.exception, refresh.PrCreationRejected)
+        for data in (
+            b"HTTP/2.0 422 bad\x00reason\r\nContent-Type: application/json\r\n\r\n{\"message\":\"rejected\"}",
+            b"HTTP/2.0 422 status\r\nContent-Type: application/json\r\nX-Test: bad\x00value\r\n\r\n{\"message\":\"rejected\"}",
+        ):
+            with patch.object(refresh.subprocess, "check_output",
+                              side_effect=subprocess.CalledProcessError(1, "gh", output=data)):
+                with self.assertRaises(RuntimeError) as error:
+                    refresh.create_profile_pr(BRANCH)
+                self.assertNotIsInstance(error.exception, refresh.PrCreationRejected)
+        for media in (b"application/json", b"application/json; charset=utf-8"):
+            data = b"HTTP/2.0 403 status\r\nContent-Type: " + media + b'\r\n\r\n{"message":"rejected"}'
+            with patch.object(refresh.subprocess, "check_output",
+                              side_effect=subprocess.CalledProcessError(1, "gh", output=data)):
+                with self.assertRaises(refresh.PrCreationRejected):
+                    refresh.create_profile_pr(BRANCH)
+
+    def test_nonstandard_and_ambiguous_json_rejection_is_uncertain(self):
+        for body in (
+            b'{"message":"rejected","extra":NaN}',
+            b'{"message":"first","message":"rejected"}',
+            '{"message":"rejected"}'.encode("utf-16"),
+            b'{"message":"rejected\xff"}',
+        ):
+            with self.subTest(body=body), patch.object(
+                refresh.subprocess, "check_output",
+                side_effect=subprocess.CalledProcessError(1, "gh", output=self.response(422, body)),
+            ):
+                with self.assertRaises(RuntimeError) as error:
+                    refresh.create_profile_pr(BRANCH)
+                self.assertNotIsInstance(error.exception, refresh.PrCreationRejected)
+
+    def test_only_explicit_documented_rejection_permits_cleanup(self):
+        for status in (403, 422):
+            with self.subTest(status=status), patch.object(
+                refresh.subprocess, "check_output",
+                side_effect=subprocess.CalledProcessError(1, "gh", output=self.response(status, b'{"message":"rejected"}')),
+            ):
+                with self.assertRaises(refresh.PrCreationRejected):
+                    refresh.create_profile_pr(BRANCH)
+        for data in (b"", b"HTTP/2.0 422", self.response(500), self.response(201), self.response(422), self.response(403, b"not json")):
+            with self.subTest(data=data), patch.object(
+                refresh.subprocess, "check_output",
+                side_effect=subprocess.CalledProcessError(1, "gh", output=data),
+            ):
+                with self.assertRaises(RuntimeError) as error:
+                    refresh.create_profile_pr(BRANCH)
+                self.assertNotIsInstance(error.exception, refresh.PrCreationRejected)
+
+
 class LocalGitTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -211,18 +291,16 @@ class LocalGitTests(unittest.TestCase):
         self.git("push", "-q", "origin", "main")
         Path("README.md").write_text(self.readme.replace("old", "new"))
 
-        def create_pr(path, *args):
-            self.assertEqual(path, f"repos/{refresh.REPOSITORY}/pulls")
-            self.assertIn("--method", args)
-            self.assertIn("POST", args)
-            self.assertIn("base=main", args)
-            self.assertIn(f"head={BRANCH}", args)
+        def create_pr(branch):
+            self.assertEqual(branch, BRANCH)
             data = pr(branch=BRANCH, managed=True)
             data["head"]["sha"] = self.git("rev-parse", "HEAD").strip()
             return data
 
-        with patch.object(refresh, "preflight", return_value=True), patch.object(refresh, "api", side_effect=create_pr):
+        with patch.object(refresh, "preflight", return_value=True), \
+                patch.object(refresh, "create_profile_pr", side_effect=create_pr) as post:
             refresh.publish(self.base, refresh.changed_generated_files(), BRANCH)
+            post.assert_called_once_with(BRANCH)
         candidate = self.git("rev-parse", "HEAD").strip()
         self.assertNotEqual(candidate, self.base)
         main = self.git("--git-dir", str(bare), "rev-parse", "refs/heads/main").strip()
@@ -238,6 +316,61 @@ class LocalGitTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.git("push", f"--force-with-lease=refs/heads/{BRANCH}:", "origin", f"HEAD:refs/heads/{BRANCH}")
         self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", f"refs/heads/{BRANCH}").strip(), candidate)
+
+    def test_confirmed_rejected_post_only_deletes_unchanged_orphan(self):
+        bare = self.root / "remote.git"
+        self.git("init", "-q", "--bare", str(bare))
+        self.git("remote", "add", "origin", str(bare))
+        self.git("push", "-q", "origin", "main")
+        # Preserve an unrelated human branch across the cleanup.
+        self.git("push", "-q", "origin", "main:refs/heads/human-work")
+        Path("README.md").write_text(self.readme.replace("old", "new"))
+        with patch.object(refresh, "preflight", return_value=True), \
+                patch.object(refresh, "create_profile_pr", side_effect=refresh.PrCreationRejected("HTTP 422")) as post, \
+                patch.object(refresh, "paginated", return_value=iter([])) as lookup:
+            with self.assertRaises(refresh.PrCreationRejected):
+                refresh.publish(self.base, refresh.changed_generated_files(), BRANCH)
+            post.assert_called_once_with(BRANCH)
+            lookup.assert_called_once()
+            query = lookup.call_args.args[0]
+            self.assertIn("state=all", query)
+            self.assertIn("head=luceat-lux-vestra%3A" + BRANCH.replace("/", "%2F"), query)
+        self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", "refs/heads/main").strip(), self.base)
+        self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", "refs/heads/human-work").strip(), self.base)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("--git-dir", str(bare), "rev-parse", f"refs/heads/{BRANCH}")
+
+    def test_uncertain_post_or_any_pr_or_ref_change_preserves_branch(self):
+        bare = self.root / "remote.git"
+        self.git("init", "-q", "--bare", str(bare))
+        self.git("remote", "add", "origin", str(bare))
+        self.git("push", "-q", "origin", "main")
+        Path("README.md").write_text(self.readme.replace("old", "new"))
+        with patch.object(refresh, "preflight", return_value=True), \
+                patch.object(refresh, "create_profile_pr", side_effect=RuntimeError("uncertain transport")), \
+                patch.object(refresh, "paginated") as lookup:
+            with self.assertRaisesRegex(RuntimeError, "uncertain"):
+                refresh.publish(self.base, refresh.changed_generated_files(), BRANCH)
+            lookup.assert_not_called()
+        original = self.git("rev-parse", "HEAD").strip()
+        ref = f"refs/heads/{BRANCH}"
+        with patch.object(refresh, "paginated", return_value=iter([{"state": "closed"}])):
+            refresh.cleanup_rejected_branch(BRANCH, original)
+        self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", ref).strip(), original)
+        with patch.object(refresh, "paginated", side_effect=RuntimeError("incomplete")):
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                refresh.cleanup_rejected_branch(BRANCH, original)
+        self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", ref).strip(), original)
+        Path("README.md").write_text(self.readme.replace("old", "later"))
+        self.git("add", "README.md")
+        self.git("commit", "-qm", "ref advanced externally")
+        moved = self.git("rev-parse", "HEAD").strip()
+        self.git("push", "-q", "origin", f"HEAD:{ref}")
+        with patch.object(refresh, "paginated", return_value=iter([])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                refresh.cleanup_rejected_branch(BRANCH, original)
+        self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", ref).strip(), moved)
+        self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", "refs/heads/main").strip(), self.base)
 
     def test_entrypoint_defers_and_noop_without_publication(self):
         env = {"GITHUB_REPOSITORY": refresh.REPOSITORY, "GITHUB_REF": refresh.BASE_REF,

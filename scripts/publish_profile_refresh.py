@@ -6,6 +6,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import urlencode
 
 REPOSITORY = "luceat-lux-vestra/luceat-lux-vestra"
 BASE_REF = "refs/heads/main"
@@ -221,6 +222,98 @@ def changed_generated_files():
     return sorted(paths)
 
 
+class PrCreationRejected(RuntimeError):
+    """The fixed GitHub POST returned an explicit rejection status."""
+
+
+def http_response(output):
+    newline = b"\r\n"
+    headers, separator, body = output.partition(newline * 2)
+    if not separator:
+        newline = b"\n"
+        headers, separator, body = output.partition(newline * 2)
+    lines = headers.split(newline)
+    match = re.fullmatch(rb"HTTP/[123](?:\.[0-9]+)? ([0-9]{3})(?: [\x09\x20-\x7e\x80-\xff]*)?", lines[0])
+    require(separator and match, "PR creation response is uncertain")
+    media_types = []
+    for line in lines[1:]:
+        name, colon, value = line.partition(b":")
+        require(
+            colon and re.fullmatch(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", name)
+            and all(b == 9 or 32 <= b < 127 or b >= 128 for b in value),
+            "PR creation response has invalid headers",
+        )
+        if name.lower() == b"content-type":
+            media_types.append(value.strip())
+    require(
+        len(media_types) == 1 and re.fullmatch(
+            rb'application/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?', media_types[0], re.I,
+        ),
+        "PR creation response has unqualified media type",
+    )
+    return int(match.group(1)), body
+
+
+def strict_json(body):
+    def reject_constant(_value):
+        raise ValueError("Nonstandard JSON constant")
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON field")
+            result[key] = value
+        return result
+
+    return json.loads(body.decode("utf-8"), parse_constant=reject_constant, object_pairs_hook=unique_object)
+
+
+def create_profile_pr(branch):
+    require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
+    try:
+        output = subprocess.check_output(
+            ["gh", "api", "--include", f"repos/{REPOSITORY}/pulls", "--method", "POST",
+             "-f", f"title={TITLE}", "-f", f"head={branch}", "-f", "base=main",
+             "-f", f"body={MARKER}\nGenerated README sections and profile SVGs only. Ordinary review and merge required."],
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError as exc:
+        # Only documented, explicit creation-rejection responses qualify for
+        # reconciliation. Transport errors, 5xx, or malformed responses do not.
+        status, body = http_response(exc.output or b"")
+        if status in (403, 422):
+            try:
+                receipt = strict_json(body)
+            except (ValueError, UnicodeDecodeError):
+                receipt = None
+            if isinstance(receipt, dict) and isinstance(receipt.get("message"), str) and receipt["message"].strip():
+                raise PrCreationRejected(f"PR creation rejected (HTTP {status})") from None
+        raise RuntimeError("PR creation outcome is uncertain; preserve branch") from None
+    status, body = http_response(output)
+    require(status == 201, "PR creation outcome is uncertain; preserve branch")
+    return strict_json(body)
+
+
+def cleanup_rejected_branch(branch, head):
+    require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
+    require(re.fullmatch(r"[0-9a-f]{40}", head), "Invalid generated head")
+    owner = REPOSITORY.split("/", 1)[0]
+    query = urlencode({"state": "all", "head": f"{owner}:{branch}"})
+    # The original POST might have collided with an already-created PR.
+    # A PR in ANY state, or an incomplete/error result, prevents deletion.
+    for _ in paginated(f"repos/{REPOSITORY}/pulls?{query}"):
+        print("PR record exists for this branch; preserve it.")
+        return
+    ref = f"refs/heads/{branch}"
+    # This exact run created the unique ref successfully. The lease rejects
+    # a moved ref, and only this ref can be deleted. GitHub provides no atomic
+    # PR-absence/ref-delete operation: an independently created PR at the same
+    # unchanged head after the lookup is not covered by the Git lease.
+    run("git", "push", f"--force-with-lease={ref}:{head}", "origin", f":{ref}")
+    print("Removed this run's confirmed orphan branch after PR rejection.")
+
+
 def publish(base, paths, branch):
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     require(paths and set(paths) <= GENERATED, "Invalid publication paths")
@@ -246,11 +339,14 @@ def publish(base, paths, branch):
     if not preflight(base):
         print("Generated branch retained without a PR after a concurrent change.")
         return
-    result = api(
-        f"repos/{REPOSITORY}/pulls", "--method", "POST",
-        "-f", f"title={TITLE}", "-f", f"head={branch}", "-f", "base=main",
-        "-f", f"body={MARKER}\nGenerated README sections and profile SVGs only. Ordinary review and merge required.",
-    )
+    try:
+        result = create_profile_pr(branch)
+    except PrCreationRejected:
+        try:
+            cleanup_rejected_branch(branch, head)
+        except (RuntimeError, subprocess.CalledProcessError, ValueError, OSError):
+            print("Orphan cleanup not confirmed; no retry.")
+        raise
     require(
         result.get("state") == "open" and pr_shape(result)
         and (result.get("head") or {}).get("sha") == head
