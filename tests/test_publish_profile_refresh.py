@@ -107,7 +107,8 @@ class PreflightTests(unittest.TestCase):
 
 class PrCreationReceiptTests(unittest.TestCase):
     def response(self, status, body=b"{}"):
-        return f"HTTP/2.0 {status} status\r\nContent-Type: application/json\r\n\r\n".encode() + body
+        # Actual gh api --include format: status LF, headers CRLF.
+        return f"HTTP/2.0 {status} status\nContent-Type: application/json\r\n\r\n".encode() + body
 
     def test_post_exact_args_and_created_receipt(self):
         with patch.object(refresh.subprocess, "check_output", return_value=self.response(201, b'{"number":41}')) as post:
@@ -119,6 +120,20 @@ class PrCreationReceiptTests(unittest.TestCase):
             self.assertIn(f"head={BRANCH}", argv)
             self.assertIn(f"title={refresh.TITLE}", argv)
             self.assertTrue(any(a.startswith(f"body={refresh.MARKER}\n") for a in argv))
+
+    def test_mixed_gh_header_format_and_uniform_supported_controls(self):
+        body = b'{"message":"rejected"}'
+        for status_end, header_end in ((b"\n", b"\r\n"), (b"\r\n", b"\r\n"), (b"\n", b"\n")):
+            data = b"HTTP/2.0 422 status" + status_end + b"Content-Type: application/json" + header_end + b"X-Other: valid" + header_end * 2 + body
+            with self.subTest(status_end=status_end, header_end=header_end):
+                self.assertEqual(refresh.http_response(data), (422, body))
+                with patch.object(refresh.subprocess, "check_output",
+                                  side_effect=subprocess.CalledProcessError(1, "gh", output=data)):
+                    with self.assertRaises(refresh.PrCreationRejected):
+                        refresh.create_profile_pr(BRANCH)
+        malformed = b"HTTP/2.0 422 status\nContent-Type: application/json\nX-Other: valid\r\n\r\n" + body
+        with self.assertRaises(RuntimeError):
+            refresh.http_response(malformed)
 
     def test_rejection_requires_valid_unique_json_content_type(self):
         for headers in (

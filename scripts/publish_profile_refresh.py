@@ -227,16 +227,21 @@ class PrCreationRejected(RuntimeError):
 
 
 def http_response(output):
+    # gh api --include prints the status line with LF but headers with CRLF.
+    # Parse the status separately, then require a consistent header block.
+    status_line, status_end, rest = output.partition(b"\n")
+    if status_line.endswith(b"\r"):
+        status_line = status_line[:-1]
+    match = re.fullmatch(rb"HTTP/[123](?:\.[0-9]+)? ([0-9]{3})(?: [\x09\x20-\x7e\x80-\xff]*)?", status_line)
+    require(status_end and match, "PR creation response is uncertain")
     newline = b"\r\n"
-    headers, separator, body = output.partition(newline * 2)
+    headers, separator, body = rest.partition(newline * 2)
     if not separator:
         newline = b"\n"
-        headers, separator, body = output.partition(newline * 2)
-    lines = headers.split(newline)
-    match = re.fullmatch(rb"HTTP/[123](?:\.[0-9]+)? ([0-9]{3})(?: [\x09\x20-\x7e\x80-\xff]*)?", lines[0])
-    require(separator and match, "PR creation response is uncertain")
+        headers, separator, body = rest.partition(newline * 2)
+    require(separator and headers, "PR creation response is uncertain")
     media_types = []
-    for line in lines[1:]:
+    for line in headers.split(newline):
         name, colon, value = line.partition(b":")
         require(
             colon and re.fullmatch(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", name)
