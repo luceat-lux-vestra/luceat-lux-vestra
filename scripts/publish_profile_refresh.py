@@ -25,6 +25,7 @@ GENERATED = frozenset({
     "assets/github-stats-light.svg",
 })
 SECTIONS = ("SELECTED-WORK", "LATEST-WRITING", "OSS-NOTABLE", "OSS-CONTRIBUTIONS")
+MAX_SVG_BYTES = 1024 * 1024
 PAGE_SIZE = 100
 MAX_PAGES = 30  # GitHub's pull-request files endpoint returns at most 3000.
 
@@ -73,9 +74,17 @@ def pr_shape(pr):
     ref = head.get("ref")
     if not isinstance(ref, str) or not ref.startswith(BRANCH_PREFIX):
         return False
+    repository = (head.get("repo") or {}).get("full_name")
+    require(
+        isinstance(repository, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository),
+        "Reserved refresh branch has unknown repository ownership",
+    )
+    # A confirmed fork branch cannot occupy the destination's local ref.
+    # It remains a human PR, so ordinary generated-path overlap still applies.
+    if repository.lower() != REPOSITORY.lower():
+        return False
     require(
         BRANCH_PATTERN.fullmatch(ref)
-        and (head.get("repo") or {}).get("full_name") == REPOSITORY
         and (pr.get("user") or {}).get("login") == BOT_NAME
         and (pr.get("body") or "").splitlines()[:1] == [MARKER]
         and pr.get("title") == TITLE,
@@ -177,6 +186,17 @@ def readme_skeleton(data):
     return data
 
 
+def validate_generated_svg(path):
+    # The SVG is generated locally from escaped templates, not fetched XML.
+    # Bound and validate the parser input anyway, without permitting DTDs.
+    with Path(path).open("rb") as stream:
+        data = stream.read(MAX_SVG_BYTES + 1)
+    require(len(data) <= MAX_SVG_BYTES, "Generated SVG exceeds size limit")
+    text = data.decode("utf-8")
+    require("<!DOCTYPE" not in text and "<!ENTITY" not in text, "Unexpected XML declaration")
+    require(ET.fromstring(text).tag == "{http://www.w3.org/2000/svg}svg", "Invalid SVG")
+
+
 def changed_generated_files():
     raw = git("status", "--porcelain=v1", "-z", "--untracked-files=all")
     require(not git("diff", "--summary"), "Unexpected file mode or type change")
@@ -190,13 +210,14 @@ def changed_generated_files():
         file = Path(path)
         require(file.is_file() and not file.is_symlink(), "Generated file is not regular")
         paths.add(path)
+    skeleton = readme_skeleton(Path("README.md").read_bytes())
     if "README.md" in paths:
         require(
-            readme_skeleton(git("show", "HEAD:README.md")) == readme_skeleton(Path("README.md").read_bytes()),
+            readme_skeleton(git("show", "HEAD:README.md")) == skeleton,
             "Unmanaged README content changed",
         )
     for path in paths - {"README.md"}:
-        require(ET.parse(path).getroot().tag == "{http://www.w3.org/2000/svg}svg", "Invalid SVG")
+        validate_generated_svg(path)
     return sorted(paths)
 
 

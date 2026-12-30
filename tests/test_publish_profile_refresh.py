@@ -56,6 +56,15 @@ class PreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unverified ownership"):
             self.check([pr(branch=BRANCH)], {25: {"README.md"}})
 
+    def test_confirmed_fork_reserved_looking_branch_is_human_with_overlap_check(self):
+        fork = pr(branch=BRANCH)
+        fork["head"]["repo"]["full_name"] = "external/profile-fork"
+        self.assertTrue(self.check([fork], {25: {"LICENSE"}}))
+        self.assertFalse(self.check([fork], {25: {"README.md"}}))
+        fork["head"]["repo"] = None
+        with self.assertRaisesRegex(RuntimeError, "unknown repository ownership"):
+            self.check([fork], {25: {"LICENSE"}})
+
     def test_managed_pr_with_unrelated_change_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "unexpected paths"):
             self.check([pr(branch=BRANCH, managed=True)], {25: {"LICENSE"}})
@@ -169,6 +178,31 @@ class LocalGitTests(unittest.TestCase):
         Path("assets/github-stats-light.svg").unlink()
         with self.assertRaisesRegex(RuntimeError, "Unexpected"):
             refresh.changed_generated_files()
+
+    def test_readme_markers_always_verified_even_if_only_svg_changes_or_noop(self):
+        malformed = self.readme.replace("<!-- LATEST-WRITING:START -->", "")
+        Path("README.md").write_text(malformed)
+        self.git("add", "README.md")
+        self.git("commit", "-qm", "malformed baseline")
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous README"):
+            refresh.changed_generated_files()
+        Path("assets/github-stats-light.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>')
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous README"):
+            refresh.changed_generated_files()
+
+    def test_generated_svg_parser_requires_bounded_utf8_without_dtd(self):
+        path = Path("assets/github-stats-light.svg")
+        path.write_text('<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"/>')
+        with self.assertRaisesRegex(RuntimeError, "Unexpected XML declaration"):
+            refresh.changed_generated_files()
+        path.write_bytes(b"x" * (refresh.MAX_SVG_BYTES + 1))
+        with self.assertRaisesRegex(RuntimeError, "size limit"):
+            refresh.changed_generated_files()
+        path.write_bytes(b"\xff")
+        with self.assertRaises(UnicodeDecodeError):
+            refresh.changed_generated_files()
+        path.write_text('<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>')
+        self.assertEqual(refresh.changed_generated_files(), [str(path)])
 
     def test_real_new_branch_push_only_and_pr_creation(self):
         bare = self.root / "remote.git"
