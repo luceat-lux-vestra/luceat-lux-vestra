@@ -10,12 +10,21 @@ on:
     paths:
       - ".github/dependabot.yml"
       - "README.md"
+      - "assets/github-contributions-dark.svg"
+      - "assets/github-contributions-light.svg"
+      - "assets/github-overview-dark.svg"
+      - "assets/github-overview-light.svg"
+      - "assets/github-stats-dark.svg"
+      - "assets/github-stats-light.svg"
       - ".github/workflows/update-profile.yml"
       - "scripts/update_profile.py"
       - "scripts/update_selected_work.py"
+      - "scripts/publish_profile_refresh.py"
+      - "scripts/render_github_overview.py"
       - "tests/test_publications_locale_selection.py"
       - "tests/test_update_selected_work.py"
       - "tests/test_update_profile_workflow.py"
+      - "tests/test_publish_profile_refresh.py"
       - "tests/test_update_profile_refresh.py"
       - "tests/test_open_source_contributions.py"
   push:
@@ -24,9 +33,11 @@ on:
       - ".github/workflows/update-profile.yml"
       - "scripts/update_profile.py"
       - "scripts/update_selected_work.py"
+      - "scripts/publish_profile_refresh.py"
       - "scripts/render_github_overview.py"
       - "tests/test_update_selected_work.py"
       - "tests/test_update_profile_workflow.py"
+      - "tests/test_publish_profile_refresh.py"
       - "tests/test_update_profile_refresh.py"
       - "tests/test_open_source_contributions.py"
 
@@ -34,8 +45,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: update-profile-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Serialize all trusted refresh triggers, without cancelling a publication.
+  group: update-profile-${{ github.event_name == 'pull_request' && github.ref || 'main-refresh' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   validate:
@@ -55,6 +67,10 @@ jobs:
       - name: Run profile updater tests
         run: python -m unittest discover -s tests -v
 
+      - name: Report refresh activation status
+        if: github.event_name != 'pull_request' && vars.PROFILE_REFRESH_PR_ENABLED != 'true'
+        run: echo "Generated profile PR publication is disabled pending owner configuration."
+
       - name: Verify selected work resolves to current repositories
         if: github.event_name == 'pull_request'
         env:
@@ -66,43 +82,33 @@ jobs:
           git diff --exit-code -- README.md
 
   update:
-    if: github.event_name != 'pull_request'
+    # The owner must separately enable repository Actions PR creation and
+    # opt in to this narrowly scoped generated-only publication job.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.PROFILE_REFRESH_PR_ENABLED == 'true'
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: write
+      contents: write # Create the generated-only branch; clean up only a confirmed orphan of this run.
+      pull-requests: write # Open one ordinary refresh PR; never approve or merge.
     steps:
       - name: Check out profile repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: true # Required only for the trusted final profile-assets push below.
+          persist-credentials: true # Required for the new generated-only branch push.
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
-      - name: Refresh dynamic profile content
+      - name: Generate profile content and open ordinary refresh PR
         env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_USER: luceat-lux-vestra
           BLOG_FEED: https://blog.ox0.uk/rss/
           BLOG_SOURCE_REPO: luceat-lux-vestra/ox0-blog
           BLOG_SOURCE_REF: main
-        run: |
-          python scripts/update_selected_work.py
-          python scripts/update_profile.py
-          python scripts/render_github_overview.py
-
-      - name: Commit generated profile content
-        run: |
-          if [ -z "$(git status --porcelain -- README.md assets)" ]; then
-            echo "Profile content is already current."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md assets/
-          git commit -m "chore: refresh profile activity"
-          git push
+        run: python scripts/publish_profile_refresh.py
