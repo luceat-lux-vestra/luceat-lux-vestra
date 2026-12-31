@@ -1,4 +1,5 @@
 """Generate profile-only changes and open one ordinary PR from trusted main."""
+import hashlib
 import json
 import os
 import re
@@ -9,6 +10,9 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 REPOSITORY = "luceat-lux-vestra/luceat-lux-vestra"
+OWNER = REPOSITORY.split("/", 1)[0]
+PAT_SECRET = "PROFILE_REFRESH_PR_TOKEN"
+PREPARED_DIGEST = "PROFILE_REFRESH_PREPARED_DIGEST"
 BASE_REF = "refs/heads/main"
 BRANCH_PREFIX = "automation/profile-refresh-"
 BRANCH_PATTERN = re.compile(r"automation/profile-refresh-[1-9][0-9]*-[1-9][0-9]*")
@@ -84,9 +88,11 @@ def pr_shape(pr):
     # It remains a human PR, so ordinary generated-path overlap still applies.
     if repository.lower() != REPOSITORY.lower():
         return False
+    user = pr.get("user")
+    login = user.get("login") if isinstance(user, dict) else None
     require(
         BRANCH_PATTERN.fullmatch(ref)
-        and (pr.get("user") or {}).get("login") == BOT_NAME
+        and isinstance(login, str) and login.lower() == OWNER.lower()
         and (pr.get("body") or "").splitlines()[:1] == [MARKER]
         and pr.get("title") == TITLE,
         "Reserved refresh branch has unverified ownership; do not alter it",
@@ -274,14 +280,45 @@ def strict_json(body):
     return json.loads(body.decode("utf-8"), parse_constant=reject_constant, object_pairs_hook=unique_object)
 
 
-def create_profile_pr(branch):
+def require_pat(token):
+    # Format is only a sanity check, not a claim about actual token permissions.
+    require(
+        any(token.startswith(prefix) and len(token) > len(prefix) for prefix in ("github_pat_", "ghp_"))
+        and not any(c.isspace() for c in token),
+        "Configure the approved classic public_repo or fine-grained profile PR token",
+    )
+
+
+def pat_environment(token):
+    require_pat(token)
+    env = os.environ.copy()
+    # Only the fixed GitHub identity/PR commands receive the PAT. Git, the
+    # generators, inventory and cleanup keep the ordinary workflow token.
+    for key in ("GITHUB_TOKEN", PAT_SECRET, "GH_DEBUG", "GH_HOST"):
+        env.pop(key, None)
+    env["GH_TOKEN"] = token
+    return env
+
+
+def verify_pat_owner(token):
+    try:
+        login = subprocess.check_output(
+            ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
+            env=pat_environment(token), stderr=subprocess.PIPE,
+        ).decode("utf-8").strip()
+    except (subprocess.CalledProcessError, UnicodeDecodeError, OSError):
+        raise RuntimeError("Profile PR token identity could not be verified") from None
+    require(login.lower() == OWNER.lower(), "Profile PR token is not owned by the expected account")
+
+
+def create_profile_pr(branch, token):
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     try:
         output = subprocess.check_output(
-            ["gh", "api", "--include", f"repos/{REPOSITORY}/pulls", "--method", "POST",
+            ["gh", "api", "--hostname", "github.com", "--include", f"repos/{REPOSITORY}/pulls", "--method", "POST",
              "-f", f"title={TITLE}", "-f", f"head={branch}", "-f", "base=main",
              "-f", f"body={MARKER}\nGenerated README sections and profile SVGs only. Ordinary review and merge required."],
-            stderr=subprocess.PIPE,
+            env=pat_environment(token), stderr=subprocess.PIPE,
         )
     except subprocess.CalledProcessError as exc:
         # Only documented, explicit creation-rejection responses qualify for
@@ -303,8 +340,7 @@ def create_profile_pr(branch):
 def cleanup_rejected_branch(branch, head):
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     require(re.fullmatch(r"[0-9a-f]{40}", head), "Invalid generated head")
-    owner = REPOSITORY.split("/", 1)[0]
-    query = urlencode({"state": "all", "head": f"{owner}:{branch}"})
+    query = urlencode({"state": "all", "head": f"{OWNER}:{branch}"})
     # The original POST might have collided with an already-created PR.
     # A PR in ANY state, or an incomplete/error result, prevents deletion.
     for _ in paginated(f"repos/{REPOSITORY}/pulls?{query}"):
@@ -319,9 +355,20 @@ def cleanup_rejected_branch(branch, head):
     print("Removed this run's confirmed orphan branch after PR rejection.")
 
 
-def publish(base, paths, branch):
+def generated_digest(base, paths, ref=None):
+    # Bind the exact base and every generated path/byte, across step boundary,
+    # then rebind the index and actual commit before any remote push.
+    records = []
+    for path in sorted(paths):
+        data = Path(path).read_bytes() if ref is None else git("show", f"{ref}:{path}")
+        records.append((path, hashlib.sha256(data).hexdigest()))
+    payload = json.dumps({"base": base, "files": records}, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def publish(base, paths, branch, token, expected_digest):
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
-    require(paths and set(paths) <= GENERATED, "Invalid publication paths")
+    require(paths and "README.md" in paths and set(paths) <= GENERATED, "Invalid substantive publication paths")
     # Create a fresh branch only; never modify main or an existing review HEAD.
     run("git", "switch", "-c", branch)
     run("git", "add", "--", *paths)
@@ -330,11 +377,20 @@ def publish(base, paths, branch):
         == [path.encode() for path in paths],
         "Staged path inventory mismatch",
     )
+    require(not git("diff", "--cached", "--summary"), "Unexpected staged file mode or type change")
+    require(generated_digest(base, paths, ref="") == expected_digest, "Staged generated content changed")
     run("git", "diff", "--cached", "--check")
     run("git", "-c", f"user.name={BOT_NAME}", "-c", f"user.email={BOT_EMAIL}",
         "commit", "-m", TITLE)
     head = git("rev-parse", "HEAD").decode().strip()
     require(git("rev-parse", "HEAD^").decode().strip() == base, "Generated commit base changed")
+    require(
+        git("diff", "--name-only", "-z", base, head).split(b"\0")[:-1]
+        == [path.encode() for path in paths]
+        and not git("diff", "--summary", base, head)
+        and generated_digest(base, paths, ref=head) == expected_digest,
+        "Committed generated content changed",
+    )
     if not preflight(base):
         return
     # An empty expected value means the remote ref MUST NOT exist. It does
@@ -345,7 +401,7 @@ def publish(base, paths, branch):
         print("Generated branch retained without a PR after a concurrent change.")
         return
     try:
-        result = create_profile_pr(branch)
+        result = create_profile_pr(branch, token)
     except PrCreationRejected:
         try:
             cleanup_rejected_branch(branch, head)
@@ -361,7 +417,7 @@ def publish(base, paths, branch):
     print(f"Generated profile refresh PR #{result['number']} opened; ordinary review required.")
 
 
-def main():
+def hosted_context():
     require(os.environ.get("GITHUB_REPOSITORY") == REPOSITORY, "Unexpected repository")
     require(os.environ.get("GITHUB_REF") == BASE_REF, "Refresh only from main")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
@@ -370,8 +426,27 @@ def main():
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid hosted run identity")
     base = git("rev-parse", "HEAD").decode().strip()
     require(base == os.environ.get("GITHUB_SHA"), "Checkout does not match triggering commit")
+    return base, branch
+
+
+def write_prepare_output(digest=None):
+    destination = os.environ.get("GITHUB_OUTPUT")
+    require(destination, "Missing workflow output path")
+    with Path(destination).open("a", encoding="utf-8") as output:
+        output.write(f"publish={'true' if digest else 'false'}\n")
+        if digest is not None:
+            require(re.fullmatch(r"[0-9a-f]{64}", digest), "Invalid prepared digest")
+            output.write(f"digest={digest}\n")
+
+
+def prepare():
+    # This step is never supplied the PAT. Do not run generators if it is
+    # accidentally present; the separate publication step injects it later.
+    require(PAT_SECRET not in os.environ, "PR token must not be present during generation")
+    base, _branch = hosted_context()
     require(not git("status", "--porcelain=v1", "-z", "--untracked-files=all"), "Dirty checkout")
     if not preflight(base):
+        write_prepare_output()
         return
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     for script in ("update_selected_work.py", "update_profile.py", "render_github_overview.py"):
@@ -379,9 +454,35 @@ def main():
     paths = changed_generated_files()
     if not paths:
         print("Profile content is already current.")
+        write_prepare_output()
         return
-    publish(base, paths, branch)
+    # Owner-authored maintenance PRs contribute to the owner's GitHub metrics.
+    # Publish statistics only alongside a real change in the managed README;
+    # an SVG-only change must not create another counted maintenance PR.
+    if "README.md" not in paths:
+        print("Only profile statistics changed; retain the last substantive refresh snapshot.")
+        write_prepare_output()
+        return
+    write_prepare_output(generated_digest(base, paths))
+
+
+def publish_prepared():
+    # This step does not run generators. The explicit identity/PR commands
+    # receive the PAT via separate child environments; ordinary commands do not.
+    token = os.environ.pop(PAT_SECRET, "")
+    require_pat(token)
+    base, branch = hosted_context()
+    digest = os.environ.get(PREPARED_DIGEST, "")
+    require(re.fullmatch(r"[0-9a-f]{64}", digest), "Missing valid prepared digest")
+    paths = changed_generated_files()
+    require("README.md" in paths, "No substantive prepared README change")
+    require(generated_digest(base, paths) == digest, "Prepared generated content changed")
+    if not preflight(base):
+        return
+    verify_pat_owner(token)
+    publish(base, paths, branch, token, digest)
 
 
 if __name__ == "__main__":
-    main()
+    require(len(sys.argv) == 2 and sys.argv[1] in ("prepare", "publish"), "Use prepare or publish")
+    (prepare if sys.argv[1] == "prepare" else publish_prepared)()

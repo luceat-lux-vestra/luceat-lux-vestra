@@ -82,15 +82,18 @@ jobs:
           git diff --exit-code -- README.md
 
   update:
-    # The owner must separately enable repository Actions PR creation and
-    # opt in to this narrowly scoped generated-only publication job.
+    # Owner opt-in and an approved PR token (fine-grained repo-only or
+    # classic public_repo) are required. PAT-created PRs can trigger ordinary
+    # validation without the native workflow-token PR approval prompt.
+    # Statistics are snapshots from the last substantive README refresh;
+    # stats-only changes do not open PRs. This job never approves or merges.
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.PROFILE_REFRESH_PR_ENABLED == 'true'
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write # Create the generated-only branch; clean up only a confirmed orphan of this run.
-      pull-requests: write # Open one ordinary refresh PR; never approve or merge.
+      pull-requests: read # Inspect open PRs/overlap only. PR creation uses the scoped PAT.
     steps:
       - name: Check out profile repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -102,7 +105,8 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Generate profile content and open ordinary refresh PR
+      - name: Generate and qualify substantive profile refresh
+        id: prepare
         env:
           PYTHONDONTWRITEBYTECODE: "1"
           GH_TOKEN: ${{ github.token }}
@@ -111,4 +115,14 @@ jobs:
           BLOG_FEED: https://blog.ox0.uk/rss/
           BLOG_SOURCE_REPO: luceat-lux-vestra/ox0-blog
           BLOG_SOURCE_REF: main
-        run: python scripts/publish_profile_refresh.py
+        run: python scripts/publish_profile_refresh.py prepare
+
+      - name: Open ordinary refresh PR from qualified content
+        if: steps.prepare.outputs.publish == 'true'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PROFILE_REFRESH_PR_TOKEN: ${{ secrets.PROFILE_REFRESH_PR_TOKEN }}
+          PROFILE_REFRESH_PREPARED_DIGEST: ${{ steps.prepare.outputs.digest }}
+        run: python scripts/publish_profile_refresh.py publish
