@@ -1,5 +1,6 @@
 import re
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from scripts import update_profile as subject
@@ -14,6 +15,7 @@ def issue(repo, number, *, pr=False, updated="2026-10-20T00:00:00Z"):
         "title": f"Work {number}",
         "html_url": f"https://github.com/{repo}/{'pull' if pr else 'issues'}/{number}",
         "updated_at": updated,
+        "user": {"login": USER},
     }
     if pr:
         result["pull_request"] = {"url": f"https://api.github.com/repos/{repo}/pulls/{number}"}
@@ -47,8 +49,11 @@ def mock_api(*, authored_issues=(), authored_prs=(), commented_issues=(), commen
                 items = reviewed_prs
             else:
                 raise AssertionError(query)
+            page = params.get("page", 1)
+            offset = (page - 1) * params["per_page"]
             return {
-                "items": list(items)[:params["per_page"]],
+                "items": list(items)[offset:offset + params["per_page"]],
+                "total_count": len(items),
                 "incomplete_results": bool(incomplete_query and incomplete_query in query),
             }
         match = re.fullmatch(r"/repos/([^/]+/[^/]+)/(issues|pulls)/(\d+)/(comments|reviews|timeline)", path)
@@ -63,6 +68,94 @@ def mock_api(*, authored_issues=(), authored_prs=(), commented_issues=(), commen
 
 
 class CollaborationSearchTest(unittest.TestCase):
+    def setUp(self):
+        clock = patch.object(subject, "_recent_cutoff", create=True,
+                             return_value=datetime(2026, 1, 1, tzinfo=timezone.utc))
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_wrong_typed_issue_result_cannot_overwrite_authored_pr(self):
+        pr = issue("external/project", 5, pr=True)
+        api, _ = mock_api(authored_prs=[pr], authored_issues=[pr])
+        with patch.object(subject, "github_json", side_effect=api):
+            with self.assertRaises(RuntimeError):
+                subject.external_contributions()
+            with self.assertRaises(RuntimeError):
+                subject.notable_external_contributions()
+
+    def test_wrong_typed_collaboration_result_is_not_verified(self):
+        pr = issue("external/project", 9, pr=True)
+        api, calls = mock_api(commented_issues=[pr])
+        with patch.object(subject, "github_json", side_effect=api):
+            with self.assertRaises(RuntimeError):
+                subject.external_contributions()
+        self.assertFalse(any(path.endswith("/comments") for path, _ in calls))
+
+    def test_search_total_rejects_wrong_kind_duplicate_and_incomplete_receipts(self):
+        issue_row = issue("external/project", 5)
+        pr_row = issue("external/project", 6, pr=True)
+        for response in (
+            {"total_count": 1, "incomplete_results": False, "items": [pr_row]},
+            {"total_count": 2, "incomplete_results": False, "items": [issue_row, issue_row]},
+            {"total_count": 1, "incomplete_results": True, "items": [issue_row]},
+            {"total_count": 1, "items": [issue_row]},
+            {"total_count": True, "incomplete_results": False, "items": [issue_row]},
+            {"total_count": 1, "incomplete_results": False, "items": []},
+            {"total_count": 0, "incomplete_results": False, "items": [issue_row]},
+            {"total_count": 1, "incomplete_results": False,
+             "items": [{**issue_row, "html_url": pr_row["html_url"]}]},
+        ):
+            with self.subTest(response=response):
+                with patch.object(subject, "github_json", return_value=response):
+                    with self.assertRaises(RuntimeError):
+                        subject.search_total(f"author:{USER} is:issue is:public")
+        with patch.object(subject, "github_json", return_value={
+            "total_count": 1, "incomplete_results": False, "items": [issue_row]
+        }):
+            self.assertEqual(subject.search_total(f"author:{USER} is:issue is:public"), 1)
+
+    def test_verified_old_collaboration_is_not_recent(self):
+        pr = issue("external/project", 7, pr=True)
+        api, _ = mock_api(commented_prs=[pr], details={
+            ("external/project", 7, "issues", "comments"): [comment("2017-07-17T00:00:00Z")]
+        })
+        with patch.object(subject, "github_json", side_effect=api):
+            self.assertEqual(subject.external_contributions(), [
+                "_No recent public contributions to external repositories found._"
+            ])
+
+    def test_contradictory_type_for_same_identity_across_searches_is_rejected(self):
+        pr = issue("external/project", 9, pr=True)
+        ticket = issue("external/project", 9)
+        api, _ = mock_api(authored_prs=[pr], authored_issues=[ticket])
+        with patch.object(subject, "github_json", side_effect=api):
+            with self.assertRaises(RuntimeError):
+                subject.external_contributions()
+            with self.assertRaises(RuntimeError):
+                subject.notable_external_contributions()
+
+    def test_notable_pagination_rejects_duplicate_or_changed_population(self):
+        items = [issue("external/project", n) for n in range(1, 102)]
+        for response in (
+            {"total_count": 101, "incomplete_results": False, "items": [items[0]]},
+            {"total_count": 102, "incomplete_results": False, "items": items[:2]},
+        ):
+            api, _ = mock_api(authored_issues=items)
+            def unstable(path, params=None):
+                if path == "/search/issues" and params.get("page") == 2:
+                    return response
+                return api(path, params)
+            with self.subTest(response=response), patch.object(subject, "github_json", side_effect=unstable):
+                with self.assertRaises(RuntimeError):
+                    subject.notable_external_contributions()
+
+    def test_search_rejects_wrong_author(self):
+        raw = {**issue("external/project", 7), "user": {"login": "different-user"}}
+        api, _ = mock_api(authored_issues=[raw])
+        with patch.object(subject, "github_json", side_effect=api):
+            with self.assertRaises(RuntimeError):
+                subject.external_contributions()
+
     def test_existing_pr_has_verified_comment_and_review_without_duplicate(self):
         repo = "zed-industries/extensions"
         item = issue(repo, 6875, pr=True, updated="2026-10-15T10:24:31Z")

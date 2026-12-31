@@ -60,6 +60,24 @@ class ProfileRefreshTest(unittest.TestCase):
         self.assertIn("[Browse Engineering Knowledge](https://github.com/luceat-lux-vestra/engineering-knowledge)", actual)
         self.assertLess(actual.index("### Engineering Knowledge"), actual.index("- new writing"))
 
+    def test_unexpected_empty_contribution_section_cannot_erase_prior_snapshot(self):
+        cases = (
+            (["_No evidence-rich external contributions identified yet._"], ["- new contribution"]),
+            (["- new notable"], ["_No recent public contributions to external repositories found._"]),
+        )
+        for notable, recent in cases:
+            with (
+                self.subTest(notable=notable, recent=recent),
+                patch.object(update_profile, "README_PATH", self.readme_path),
+                patch.object(update_profile, "latest_writing", return_value=["- new writing"]),
+                patch.object(update_profile, "notable_external_contributions", return_value=(notable, set())),
+                patch.object(update_profile, "external_contributions", return_value=recent),
+                patch.object(update_profile, "generate_github_assets") as assets,
+            ):
+                self.assertEqual(update_profile.main(), 1)
+                assets.assert_not_called()
+                self.assertEqual(self.readme_path.read_text(encoding="utf-8"), README)
+
     def test_upstream_failure_is_not_green_and_preserves_readme(self):
         stderr = io.StringIO()
         with (
