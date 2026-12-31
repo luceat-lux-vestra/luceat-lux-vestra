@@ -995,6 +995,7 @@ def _reject_empty_regression(readme: str, section: str, lines: list[str]) -> Non
 
 
 def main() -> int:
+    global _public_issue_failed
     readme = README_PATH.read_text(encoding="utf-8")
     updated = readme
     failures: list[str] = []
@@ -1015,6 +1016,13 @@ def main() -> int:
             updated = update_section(updated, section, lines)
             print(f"updated {section}: {len(lines)} item(s)")
         except Exception as exc:
+            # Per-page validation is not the whole population contract:
+            # later totals, duplicate identities and downstream verification
+            # can invalidate a qualified anonymous result. The refresh can no
+            # longer publish, so do not spend more anonymous search allowance
+            # in the remaining diagnostic sections.
+            if _public_issue_queries:
+                _public_issue_failed = True
             failures.append(section)
             print(f"error: could not update {section}: {exc}", file=sys.stderr)
 

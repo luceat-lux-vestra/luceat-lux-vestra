@@ -4,6 +4,8 @@ import unittest
 import urllib.error
 from datetime import datetime, timezone
 from functools import partial
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from scripts import update_profile as subject
@@ -928,6 +930,53 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 subject._search_page("issue", self.params, authored=True)
         public.assert_called_once()
+
+    def test_invalid_recovered_population_stops_later_section_fallback(self):
+        first_page = [row(number) for number in range(1, 101)]
+        readme = "\n".join(
+            f"{start}\n- previous {section}\n{end}"
+            for section, (start, end) in subject.SECTIONS.items()
+        )
+        cases = (
+            ("duplicate", [receipt(*first_page, total=101), receipt(first_page[-1], total=101)]),
+            ("changed total", [receipt(*first_page, total=101), receipt(row(101), row(102), total=102)]),
+            ("result cap", [receipt(*first_page, total=1001)]),
+            ("cross-kind identity", [receipt(row(1))]),
+        )
+        for label, pages in cases:
+            def native(path, params):
+                self.assertEqual(path, "/search/issues")
+                query, sort = params["q"], params.get("sort")
+                if "is:issue" in query:
+                    if sort == "created":
+                        return receipt(*([row(1, pr=True)] + first_page[1:]), total=101)
+                    if sort == "updated" and query.startswith(f"author:{USER}"):
+                        return receipt(row(123, pr=True))
+                if "is:pr" in query and sort == "created" and label == "cross-kind identity":
+                    return receipt(row(1, pr=True))
+                return receipt()
+
+            with (
+                self.subTest(label=label),
+                TemporaryDirectory() as directory,
+                patch.object(subject, "_public_issue_queries", set()),
+                patch.object(subject, "_public_issue_requests", 0),
+                patch.object(subject, "_public_issue_failed", False),
+                patch.object(subject, "github_json", side_effect=native),
+                patch.object(subject, "public_github_json", side_effect=[*pages, receipt()]) as public,
+                patch.object(subject, "latest_writing", return_value=["- new writing"]),
+                patch.object(subject, "generate_github_assets") as assets,
+            ):
+                target = Path(directory) / "README.md"
+                target.write_text(readme, encoding="utf-8")
+                with patch.object(subject, "README_PATH", target):
+                    self.assertEqual(subject.main(), 1)
+                # Once notable qualification failed, recent contribution diagnosis
+                # must not spend another anonymous request or publish partial data.
+                self.assertEqual(public.call_count, len(pages))
+                self.assertTrue(subject._public_issue_failed)
+                self.assertEqual(target.read_text(encoding="utf-8"), readme)
+                assets.assert_not_called()
 
     def test_hard_per_process_anonymous_budget_refuses_excess(self):
         with (
