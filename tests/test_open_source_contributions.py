@@ -256,7 +256,7 @@ class CollaborationSearchTest(unittest.TestCase):
                 subject.external_contributions()
 
     def test_verified_recent_or_notable_authored_thread_needs_no_fallback(self):
-        old = issue("external/project", 13, updated="2026-12-20T00:00:00Z")
+        old = issue("external/project", 13, updated="2026-11-20T00:00:00Z")
         old["created_at"] = "2024-06-01T00:00:00Z"
         api, calls = mock_api(authored_issues=[old], commented_issues=[old], details={
             ("external/project", 13, "issues", "comments"): [comment("2026-11-20T00:00:00Z")],
@@ -269,6 +269,60 @@ class CollaborationSearchTest(unittest.TestCase):
             self.assertEqual(subject.external_contributions(excluded_keys={("external/project", 13)}),
                              [subject.EMPTY_RECENT])
         self.assertFalse(any(path.endswith("/13/comments") for path, _ in calls))
+
+    def test_recent_authored_thread_with_newer_owner_activity_outside_sample(self):
+        item = issue("external/project", 22, updated="2026-12-20T00:00:00Z")
+        item["created_at"] = "2026-07-01T00:00:00Z"
+        api, calls = mock_api(authored_issues=[item], details={
+            ("external/project", 22, "issues", "comments"): [
+                comment("2026-11-20T00:00:00Z"), comment("2026-12-20T00:00:00Z", user="another"),
+            ]
+        })
+        with patch.object(subject, "github_json", side_effect=api):
+            lines = subject.external_contributions()
+        self.assertIn("— 2026-11-20", lines[0])
+        self.assertNotIn("2026-12-20", lines[0])
+        self.assertTrue(any(path == "/repos/external/project/issues/22/comments" for path, _ in calls))
+
+    def test_recent_authored_thread_without_owner_activity_retains_creation_date(self):
+        item = issue("external/project", 23, updated="2026-12-20T00:00:00Z")
+        item["created_at"] = "2026-07-01T00:00:00Z"
+        api, calls = mock_api(authored_issues=[item], details={
+            ("external/project", 23, "issues", "comments"): [
+                comment("2026-12-20T00:00:00Z", user="another"),
+            ]
+        })
+        with patch.object(subject, "github_json", side_effect=api):
+            lines = subject.external_contributions()
+        self.assertIn("— 2026-07-01", lines[0])
+        self.assertTrue(any(path == "/repos/external/project/issues/23/comments" for path, _ in calls))
+
+    def test_earlier_verified_owner_activity_still_checks_possible_newer_activity(self):
+        item = issue("external/project", 24, updated="2026-12-20T00:00:00Z")
+        item["created_at"] = "2026-06-01T00:00:00Z"
+        api, calls = mock_api(authored_issues=[item], commented_issues=[item], details={
+            ("external/project", 24, "issues", "comments"): [comment("2026-08-01T00:00:00Z")]
+        })
+        comment_reads = 0
+        def response(path, params=None):
+            nonlocal comment_reads
+            if path.endswith("/24/comments"):
+                comment_reads += 1
+                if comment_reads == 2:
+                    return [comment("2026-11-20T00:00:00Z")]
+            return api(path, params)
+        with patch.object(subject, "github_json", side_effect=response):
+            lines = subject.external_contributions()
+        self.assertIn("— 2026-11-20", lines[0])
+        self.assertEqual(comment_reads, 2)
+
+    def test_authored_thread_update_cannot_predate_creation(self):
+        item = issue("external/project", 25, updated="2026-07-01T00:00:00Z")
+        item["created_at"] = "2026-12-20T00:00:00Z"
+        api, _ = mock_api(authored_issues=[item])
+        with patch.object(subject, "github_json", side_effect=api):
+            with self.assertRaises(RuntimeError):
+                subject.external_contributions()
 
     def test_existing_pr_has_verified_comment_and_review_without_duplicate(self):
         repo = "zed-industries/extensions"

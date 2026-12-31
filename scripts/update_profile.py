@@ -615,7 +615,7 @@ def external_contributions(
     excluded_keys = excluded_keys or set()
     authored: dict[tuple[str, int], dict[str, Any]] = {}
     cutoff = _recent_cutoff()
-    possible_recent: set[tuple[str, int]] = set()
+    possible_newer: dict[tuple[str, int], datetime] = {}
     for kind in ("pr", "issue"):
         _, rows = _search_page(
             kind,
@@ -637,8 +637,11 @@ def external_contributions(
             # is verified owner activity; only verified owner collaboration can advance it.
             created = _activity_timestamp(raw.get("created_at"))
             item["updated_at"] = created.isoformat()
-            if created < cutoff <= _activity_timestamp(raw.get("updated_at")):
-                possible_recent.add(item["key"])
+            thread_updated = _activity_timestamp(raw.get("updated_at"))
+            if thread_updated < created:
+                raise RuntimeError("GitHub authored thread update predates creation")
+            if thread_updated > created and thread_updated >= cutoff:
+                possible_newer[item["key"]] = thread_updated
             authored[item["key"]] = item
 
     # A failed search or verification is not "no activity". Abort the refresh
@@ -652,12 +655,14 @@ def external_contributions(
             _record_owner_activity(baseline, item["updated_at"], item["notes"])
 
     # A candidate can be outside the first collaboration-search page despite
-    # a recent owner comment. Check only already-discovered old authored
-    # candidates with recent thread updates, before claiming they are stale.
-    for key in sorted(possible_recent - excluded_keys):
-        baseline = authored[key]
-        if not _is_recent(baseline["updated_at"], cutoff):
-            _verify_authored_activity(baseline)
+    # a newer owner comment. Verify already-sampled authors when the general
+    # update is both recent and later than the newest confirmed owner activity.
+    # This does not expand the bounded search into an exhaustive global ranking.
+    for key, thread_updated in sorted(possible_newer.items()):
+        if key not in excluded_keys:
+            baseline = authored[key]
+            if _activity_timestamp(baseline["updated_at"]) < thread_updated:
+                _verify_authored_activity(baseline)
 
     # Preserve four authored slots, then up to two distinct collaboration-only
     # threads. Sort the combined display by verified recent activity.
