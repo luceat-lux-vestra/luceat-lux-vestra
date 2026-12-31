@@ -1,6 +1,7 @@
 import re
 import unittest
 from datetime import datetime, timezone
+from functools import partial
 from unittest.mock import patch
 
 from scripts import update_profile as subject
@@ -142,11 +143,13 @@ class CollaborationSearchTest(unittest.TestCase):
             {"total_count": 102, "incomplete_results": False, "items": items[:2]},
         ):
             api, _ = mock_api(authored_issues=items)
-            def unstable(path, params=None, *, response=response, api=api):
+            def unstable(response, api, path, params=None):
                 if path == "/search/issues" and params.get("page") == 2:
                     return response
                 return api(path, params)
-            with self.subTest(response=response), patch.object(subject, "github_json", side_effect=unstable):
+            with self.subTest(response=response), patch.object(
+                subject, "github_json", side_effect=partial(unstable, response, api)
+            ):
                 with self.assertRaises(RuntimeError):
                     subject.notable_external_contributions()
 
@@ -190,6 +193,82 @@ class CollaborationSearchTest(unittest.TestCase):
         with patch.object(subject, "github_json", side_effect=api):
             with self.assertRaises(RuntimeError):
                 subject.external_contributions()
+
+    def test_old_authored_candidate_outside_collaboration_sample_is_verified(self):
+        old = issue("external/project", 99, updated="2026-12-20T00:00:00Z")
+        old["created_at"] = "2024-06-01T00:00:00Z"
+        crowd = [issue("other/project", n, updated="2026-12-31T00:00:00Z") for n in range(1, 9)]
+        details = {("other/project", n, "issues", "comments"): [
+            comment("2025-12-31T00:00:00Z"), comment("2026-12-31T00:00:00Z", user="another")
+        ] for n in range(1, 9)}
+        details[("external/project", 99, "issues", "comments")] = [
+            comment("2026-10-30T00:00:00Z"), comment("2026-12-20T00:00:00Z", user="another")
+        ]
+        api, calls = mock_api(authored_issues=[old], commented_issues=crowd + [old], details=details)
+        with patch.object(subject, "github_json", side_effect=api):
+            lines = subject.external_contributions()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("**Issue · Commented**", lines[0])
+        self.assertIn("— 2026-10-30", lines[0])
+        self.assertTrue(any(path == "/repos/external/project/issues/99/comments" for path, _ in calls))
+
+    def test_old_authored_pr_outside_search_can_be_verified_by_review(self):
+        old = issue("external/project", 9, pr=True, updated="2026-12-20T00:00:00Z")
+        old["created_at"] = "2024-06-01T00:00:00Z"
+        api, _ = mock_api(authored_prs=[old], details={
+            ("external/project", 9, "pulls", "reviews"): [review("2026-10-30T00:00:00Z")],
+        })
+        with patch.object(subject, "github_json", side_effect=api):
+            lines = subject.external_contributions()
+        self.assertIn("**PR · Reviewed**", lines[0])
+        self.assertIn("— 2026-10-30", lines[0])
+
+    def test_old_authored_thread_with_only_non_owner_updates_is_not_credited(self):
+        old = issue("external/project", 10, updated="2026-12-20T00:00:00Z")
+        old["created_at"] = "2024-06-01T00:00:00Z"
+        api, calls = mock_api(authored_issues=[old], details={
+            ("external/project", 10, "issues", "comments"): [
+                comment("2026-12-20T00:00:00Z", user="another"),
+            ],
+        })
+        with patch.object(subject, "github_json", side_effect=api):
+            self.assertEqual(subject.external_contributions(), [subject.EMPTY_RECENT])
+        self.assertTrue(any(path == "/repos/external/project/issues/10/comments" for path, _ in calls))
+
+    def test_old_authored_thread_without_recent_update_does_not_scan_details(self):
+        old = issue("external/project", 11, updated="2025-12-31T00:00:00Z")
+        old["created_at"] = "2024-06-01T00:00:00Z"
+        api, calls = mock_api(authored_issues=[old])
+        with patch.object(subject, "github_json", side_effect=api):
+            self.assertEqual(subject.external_contributions(), [subject.EMPTY_RECENT])
+        self.assertFalse(any(path.endswith("/comments") for path, _ in calls))
+
+    def test_authored_fallback_detail_failure_is_fatal(self):
+        old = issue("external/project", 12, updated="2026-12-20T00:00:00Z")
+        old["created_at"] = "2024-06-01T00:00:00Z"
+        api, _ = mock_api(authored_issues=[old])
+        def broken(path, params=None):
+            if path.endswith("/12/comments"):
+                raise OSError("GitHub unavailable")
+            return api(path, params)
+        with patch.object(subject, "github_json", side_effect=broken):
+            with self.assertRaises(OSError):
+                subject.external_contributions()
+
+    def test_verified_recent_or_notable_authored_thread_needs_no_fallback(self):
+        old = issue("external/project", 13, updated="2026-12-20T00:00:00Z")
+        old["created_at"] = "2024-06-01T00:00:00Z"
+        api, calls = mock_api(authored_issues=[old], commented_issues=[old], details={
+            ("external/project", 13, "issues", "comments"): [comment("2026-11-20T00:00:00Z")],
+        })
+        with patch.object(subject, "github_json", side_effect=api):
+            self.assertIn("— 2026-11-20", subject.external_contributions()[0])
+        self.assertEqual(sum(path.endswith("/13/comments") for path, _ in calls), 1)
+        api, calls = mock_api(authored_issues=[old])
+        with patch.object(subject, "github_json", side_effect=api):
+            self.assertEqual(subject.external_contributions(excluded_keys={("external/project", 13)}),
+                             [subject.EMPTY_RECENT])
+        self.assertFalse(any(path.endswith("/13/comments") for path, _ in calls))
 
     def test_existing_pr_has_verified_comment_and_review_without_duplicate(self):
         repo = "zed-industries/extensions"

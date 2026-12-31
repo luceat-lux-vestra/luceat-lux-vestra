@@ -590,12 +590,32 @@ def _is_recent(timestamp: str, cutoff: datetime) -> bool:
     return _activity_timestamp(timestamp) >= cutoff
 
 
+def _record_owner_activity(item: dict[str, Any], when: str, notes: set[str]) -> None:
+    item["notes"].update(notes)
+    item["updated_at"] = max(
+        _activity_timestamp(item["updated_at"]),
+        _activity_timestamp(when),
+    ).isoformat()
+
+
+def _verify_authored_activity(item: dict[str, Any]) -> None:
+    # Reuse the bounded thread-detail verifier; an actor's own comment or
+    # review must actually exist, not merely a recent general thread update.
+    channels = ("commented", "reviewed") if item["kind"] == "PR" else ("commented",)
+    for channel in channels:
+        verified = _verified_user_activity(item["repo"], item["number"], channel=channel)
+        if verified is not None:
+            _record_owner_activity(item, *verified)
+
+
 def external_contributions(
     *, excluded_keys: set[tuple[str, int]] | None = None
 ) -> list[str]:
     """Use authored Issues/PRs as baseline and verified collaboration as enrichment."""
     excluded_keys = excluded_keys or set()
     authored: dict[tuple[str, int], dict[str, Any]] = {}
+    cutoff = _recent_cutoff()
+    possible_recent: set[tuple[str, int]] = set()
     for kind in ("pr", "issue"):
         _, rows = _search_page(
             kind,
@@ -615,7 +635,10 @@ def external_contributions(
                 raise RuntimeError("GitHub authored searches repeated an identity across types")
             # Thread updates may belong to someone else. Authoring the thread
             # is verified owner activity; only verified owner collaboration can advance it.
-            item["updated_at"] = _activity_timestamp(raw.get("created_at")).isoformat()
+            created = _activity_timestamp(raw.get("created_at"))
+            item["updated_at"] = created.isoformat()
+            if created < cutoff <= _activity_timestamp(raw.get("updated_at")):
+                possible_recent.add(item["key"])
             authored[item["key"]] = item
 
     # A failed search or verification is not "no activity". Abort the refresh
@@ -626,15 +649,18 @@ def external_contributions(
         if baseline is not None:
             if baseline["kind"] != item["kind"]:
                 raise RuntimeError("GitHub authored and collaboration searches disagree on thread type")
-            baseline["notes"].update(item["notes"])
-            baseline["updated_at"] = max(
-                _activity_timestamp(baseline["updated_at"]),
-                _activity_timestamp(item["updated_at"]),
-            ).isoformat()
+            _record_owner_activity(baseline, item["updated_at"], item["notes"])
+
+    # A candidate can be outside the first collaboration-search page despite
+    # a recent owner comment. Check only already-discovered old authored
+    # candidates with recent thread updates, before claiming they are stale.
+    for key in sorted(possible_recent - excluded_keys):
+        baseline = authored[key]
+        if not _is_recent(baseline["updated_at"], cutoff):
+            _verify_authored_activity(baseline)
 
     # Preserve four authored slots, then up to two distinct collaboration-only
     # threads. Sort the combined display by verified recent activity.
-    cutoff = _recent_cutoff()
     authored_items = sorted(
         (item for key, item in authored.items()
          if key not in excluded_keys and _is_recent(item["updated_at"], cutoff)),
