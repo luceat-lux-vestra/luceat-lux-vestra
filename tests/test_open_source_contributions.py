@@ -944,7 +944,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
             ("cross-kind identity", [receipt(row(1))]),
         )
         for label, pages in cases:
-            def native(path, params):
+            def native(path, params, *, label=label):
                 self.assertEqual(path, "/search/issues")
                 query, sort = params["q"], params.get("sort")
                 if "is:issue" in query:
