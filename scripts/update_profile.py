@@ -11,7 +11,7 @@ import sys
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,9 @@ NOTABLE_UPSTREAM_LIMIT = 3
 NOTABLE_EVIDENCE_THRESHOLD = 7
 NOTABLE_OUTCOME_LIMIT = 1
 NOTABLE_TIMELINE_PAGE_LIMIT = 10
+RECENT_CONTRIBUTION_DAYS = 365
+EMPTY_NOTABLE = "_No evidence-rich external contributions identified yet._"
+EMPTY_RECENT = "_No recent public contributions to external repositories found._"
 
 SECTIONS = {
     "writing": ("<!-- LATEST-WRITING:START -->", "<!-- LATEST-WRITING:END -->"),
@@ -194,6 +197,63 @@ COLLABORATION_SEARCH_LIMIT = 8
 COLLABORATION_PAGE_LIMIT = 3
 
 
+def _search_row_key(raw: Any, kind: str, *, authored: bool) -> tuple[str, int]:
+    """Bind returned issue/PR identity to the requested type and canonical resource."""
+    if not isinstance(raw, dict):
+        raise RuntimeError("GitHub search item is not an object")
+    repository_url = raw.get("repository_url")
+    repo = re.fullmatch(
+        r"https://api\.github\.com/repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
+        repository_url if isinstance(repository_url, str) else "",
+    )
+    number = raw.get("number")
+    if repo is None or type(number) is not int or number <= 0:
+        raise RuntimeError("GitHub search item identity is invalid")
+    name = repo.group(1)
+    marker = raw.get("pull_request")
+    if kind == "pr":
+        if not isinstance(marker, dict) or str(marker.get("url") or "").lower() != (
+            f"{GITHUB_API}/repos/{name}/pulls/{number}".lower()
+        ):
+            raise RuntimeError("GitHub PR search returned a non-PR or invalid PR item")
+        route = "pull"
+    else:
+        if "pull_request" in raw:
+            raise RuntimeError("GitHub issue search returned a pull request")
+        route = "issues"
+    if str(raw.get("html_url") or "").lower() != f"https://github.com/{name}/{route}/{number}".lower():
+        raise RuntimeError("GitHub search item URL contradicts its identity/type")
+    if authored:
+        user = raw.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        if not isinstance(login, str) or login.lower() != USER.lower():
+            raise RuntimeError("GitHub authored search returned a different author")
+    return name.lower(), number
+
+
+def _search_page(kind: str, params: dict[str, str | int], *, authored: bool) -> tuple[int, list[dict[str, Any]]]:
+    """Require an explicit complete search receipt; do not reinterpret mismatched rows."""
+    result = github_json("/search/issues", params)
+    if not isinstance(result, dict) or result.get("incomplete_results") is not False:
+        raise RuntimeError("GitHub search was incomplete or unverified")
+    total = result.get("total_count")
+    rows = result.get("items")
+    size = int(params["per_page"])
+    page = int(params.get("page", 1))
+    if type(total) is not int or total < 0 or not isinstance(rows, list):
+        raise RuntimeError("GitHub search count/items are invalid")
+    expected = min(size, max(0, min(total, 1000) - (page - 1) * size))
+    if len(rows) != expected:
+        raise RuntimeError("GitHub search count contradicts page population")
+    seen: set[tuple[str, int]] = set()
+    for raw in rows:
+        key = _search_row_key(raw, kind, authored=authored)
+        if key in seen:
+            raise RuntimeError("GitHub search returned duplicate items")
+        seen.add(key)
+    return total, rows
+
+
 def _external_thread(item: dict[str, Any]) -> dict[str, Any] | None:
     repository_url = str(item.get("repository_url") or "")
     if "/repos/" not in repository_url:
@@ -252,7 +312,7 @@ def _verified_user_activity(
                 if not timestamp:
                     continue
                 notes.add(note)
-                last_activity = max(last_activity, timestamp)
+                last_activity = max(last_activity, _activity_timestamp(timestamp).isoformat())
             if len(batch) < 100:
                 break
         else:
@@ -269,23 +329,20 @@ def _external_collaboration() -> dict[tuple[str, int], dict[str, Any]]:
         (f"commenter:{USER}", "pr", "commented"),
         (f"reviewed-by:{USER}", "pr", "reviewed"),
     ):
-        result = github_json(
-            "/search/issues",
+        _, rows = _search_page(
+            kind,
             {
-                "q": f"{qualifier} is:{kind} -user:{USER}",
+                "q": f"{qualifier} is:{kind} is:public -user:{USER}",
                 "sort": "updated",
                 "order": "desc",
                 "per_page": COLLABORATION_SEARCH_LIMIT,
             },
+            authored=False,
         )
-        if not isinstance(result, dict) or result.get("incomplete_results"):
-            raise RuntimeError(f"GitHub collaboration search was incomplete: {qualifier} is:{kind}")
-        for raw in result.get("items", []):
+        for raw in rows:
             item = _external_thread(raw)
             if item is None or not item["title"] or not item["url"]:
                 continue
-            if kind == "pr":
-                item["kind"] = "PR"
             try:
                 verified = _verified_user_activity(item["repo"], item["number"], channel=channel)
             except Exception as exc:
@@ -299,6 +356,8 @@ def _external_collaboration() -> dict[tuple[str, int], dict[str, Any]]:
             if previous is None:
                 merged[item["key"]] = item
             else:
+                if previous["kind"] != item["kind"]:
+                    raise RuntimeError("GitHub collaboration searches disagree on thread type")
                 previous["notes"].update(notes)
                 previous["updated_at"] = max(previous["updated_at"], when)
     return merged
@@ -426,12 +485,15 @@ def notable_external_contributions() -> tuple[list[str], set[tuple[str, int]]]:
     """Select recent verified upstream outcomes plus evidence-rich work."""
     candidates: dict[tuple[str, int], tuple[int, dict[str, Any], str]] = {}
     completed: dict[tuple[str, int], tuple[dict[str, Any], dict[str, Any], str]] = {}
+    all_seen: set[tuple[str, int]] = set()
     for kind in ("issue", "pr"):
         # Search multiple pages so older valuable reports do not disappear as
-        # newer issues are filed. The GitHub Search API caps results at 1,000.
+        # newer issues are filed. Reject changed totals or duplicate pages.
+        seen: set[tuple[str, int]] = set()
+        expected_total: int | None = None
         for page in range(1, 11):
-            result = github_json(
-                "/search/issues",
+            total, batch = _search_page(
+                kind,
                 {
                     "q": f"author:{USER} is:{kind} is:public -user:{USER}",
                     "sort": "created",
@@ -439,29 +501,30 @@ def notable_external_contributions() -> tuple[list[str], set[tuple[str, int]]]:
                     "per_page": 100,
                     "page": page,
                 },
+                authored=True,
             )
-            if not isinstance(result, dict) or result.get("incomplete_results"):
-                raise RuntimeError(f"GitHub {kind} notable contribution search was incomplete")
-            batch = result.get("items")
-            if not isinstance(batch, list):
-                raise RuntimeError(f"GitHub {kind} notable contribution items missing")
+            if total > 1000:
+                raise RuntimeError("GitHub notable contribution search exceeds 1,000 results")
+            if expected_total is not None and total != expected_total:
+                raise RuntimeError("GitHub notable contribution population changed during pagination")
+            expected_total = total
             for raw in batch:
+                key = _search_row_key(raw, kind, authored=True)
+                if key in all_seen:
+                    raise RuntimeError("GitHub notable contribution search repeated an identity across results")
+                all_seen.add(key)
+                seen.add(key)
                 item = _external_thread(raw)
                 if item is None or not item["title"] or not item["url"]:
                     continue
-                item["kind"] = "PR" if kind == "pr" else "Issue"
                 created = str(raw.get("created_at") or item["updated_at"])
                 if kind == "issue" and raw.get("state") == "closed" and raw.get("state_reason") == "completed":
                     completed[item["key"]] = (raw, item, created)
                 score = _upstream_evidence_score(raw)
                 if score >= NOTABLE_EVIDENCE_THRESHOLD:
                     candidates[item["key"]] = (score, item, created)
-            if len(batch) < 100:
+            if len(seen) == total:
                 break
-        else:
-            # Avoid representing a truncated search as complete ranking.
-            if int(result.get("total_count") or 0) > 1000:
-                raise RuntimeError("GitHub notable contribution search exceeds 1,000 results")
 
     # A bounded outcome lane preserves evidence-rich reports instead of
     # displacing them with a flood of recently closed issues.
@@ -504,9 +567,45 @@ def notable_external_contributions() -> tuple[list[str], set[tuple[str, int]]]:
         for _, item, created in selected
     )
     return (
-        lines or ["_No evidence-rich external contributions identified yet._"],
+        lines or [EMPTY_NOTABLE],
         {item["key"] for _, item, _ in selected} | {item["key"] for item, _, _ in outcomes},
     )
+
+
+def _recent_cutoff() -> datetime:
+    return datetime.now(timezone.utc) - timedelta(days=RECENT_CONTRIBUTION_DAYS)
+
+
+def _activity_timestamp(timestamp: str) -> datetime:
+    try:
+        value = datetime.fromisoformat(timestamp)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("GitHub contribution timestamp is invalid") from exc
+    if value.tzinfo is None:
+        raise RuntimeError("GitHub contribution timestamp has no timezone")
+    return value.astimezone(timezone.utc)
+
+
+def _is_recent(timestamp: str, cutoff: datetime) -> bool:
+    return _activity_timestamp(timestamp) >= cutoff
+
+
+def _record_owner_activity(item: dict[str, Any], when: str, notes: set[str]) -> None:
+    item["notes"].update(notes)
+    item["updated_at"] = max(
+        _activity_timestamp(item["updated_at"]),
+        _activity_timestamp(when),
+    ).isoformat()
+
+
+def _verify_authored_activity(item: dict[str, Any]) -> None:
+    # Reuse the bounded thread-detail verifier; an actor's own comment or
+    # review must actually exist, not merely a recent general thread update.
+    channels = ("commented", "reviewed") if item["kind"] == "PR" else ("commented",)
+    for channel in channels:
+        verified = _verified_user_activity(item["repo"], item["number"], channel=channel)
+        if verified is not None:
+            _record_owner_activity(item, *verified)
 
 
 def external_contributions(
@@ -515,23 +614,34 @@ def external_contributions(
     """Use authored Issues/PRs as baseline and verified collaboration as enrichment."""
     excluded_keys = excluded_keys or set()
     authored: dict[tuple[str, int], dict[str, Any]] = {}
+    cutoff = _recent_cutoff()
+    possible_newer: dict[tuple[str, int], datetime] = {}
     for kind in ("pr", "issue"):
-        result = github_json(
-            "/search/issues",
+        _, rows = _search_page(
+            kind,
             {
-                "q": f"author:{USER} is:{kind} -user:{USER}",
+                "q": f"author:{USER} is:{kind} is:public -user:{USER}",
                 "sort": "updated",
                 "order": "desc",
                 "per_page": 20,
             },
+            authored=True,
         )
-        if not isinstance(result, dict) or result.get("incomplete_results"):
-            raise RuntimeError(f"GitHub {kind} contribution search was incomplete")
-        for raw in result.get("items", []):
+        for raw in rows:
             item = _external_thread(raw)
             if item is None:
                 continue
-            item["kind"] = "PR" if kind == "pr" else "Issue"
+            if item["key"] in authored:
+                raise RuntimeError("GitHub authored searches repeated an identity across types")
+            # Thread updates may belong to someone else. Authoring the thread
+            # is verified owner activity; only verified owner collaboration can advance it.
+            created = _activity_timestamp(raw.get("created_at"))
+            item["updated_at"] = created.isoformat()
+            thread_updated = _activity_timestamp(raw.get("updated_at"))
+            if thread_updated < created:
+                raise RuntimeError("GitHub authored thread update predates creation")
+            if thread_updated > created and thread_updated >= cutoff:
+                possible_newer[item["key"]] = thread_updated
             authored[item["key"]] = item
 
     # A failed search or verification is not "no activity". Abort the refresh
@@ -540,19 +650,32 @@ def external_contributions(
     for key, item in recent.items():
         baseline = authored.get(key)
         if baseline is not None:
-            baseline["notes"].update(item["notes"])
-            baseline["updated_at"] = max(baseline["updated_at"], item["updated_at"])
+            if baseline["kind"] != item["kind"]:
+                raise RuntimeError("GitHub authored and collaboration searches disagree on thread type")
+            _record_owner_activity(baseline, item["updated_at"], item["notes"])
+
+    # A candidate can be outside the first collaboration-search page despite
+    # a newer owner comment. Verify already-sampled authors when the general
+    # update is both recent and later than the newest confirmed owner activity.
+    # This does not expand the bounded search into an exhaustive global ranking.
+    for key, thread_updated in sorted(possible_newer.items()):
+        if key not in excluded_keys:
+            baseline = authored[key]
+            if _activity_timestamp(baseline["updated_at"]) < thread_updated:
+                _verify_authored_activity(baseline)
 
     # Preserve four authored slots, then up to two distinct collaboration-only
     # threads. Sort the combined display by verified recent activity.
     authored_items = sorted(
-        (item for key, item in authored.items() if key not in excluded_keys),
+        (item for key, item in authored.items()
+         if key not in excluded_keys and _is_recent(item["updated_at"], cutoff)),
         key=lambda item: (item["updated_at"], item["repo"].lower(), item["number"]),
         reverse=True,
     )
     selected = authored_items[:4]
     additional = sorted(
-        (item for key, item in recent.items() if key not in authored and key not in excluded_keys),
+        (item for key, item in recent.items()
+         if key not in authored and key not in excluded_keys and _is_recent(item["updated_at"], cutoff)),
         key=lambda item: (item["updated_at"], item["repo"].lower(), item["number"]),
         reverse=True,
     )
@@ -562,7 +685,7 @@ def external_contributions(
         reverse=True,
     )
     if not selected:
-        return ["_No recent public contributions to external repositories found._"]
+        return [EMPTY_RECENT]
 
     lines = []
     for item in selected:
@@ -595,8 +718,13 @@ def owned_public_repo_stats() -> tuple[int, int]:
 
 
 def search_total(query: str) -> int:
-    result = github_json("/search/issues", {"q": query, "per_page": 1})
-    return int(result.get("total_count") or 0)
+    # Provider totals are sampled, not independently enumerated; reject
+    # contradictory item types/counts rather than publish an unqualified total.
+    kinds = [term[3:] for term in query.split() if term in ("is:pr", "is:issue")]
+    if len(kinds) != 1 or f"author:{USER}" not in query.split() or "is:public" not in query.split():
+        raise RuntimeError("GitHub metric search scope is invalid")
+    total, _ = _search_page(kinds[0], {"q": query, "per_page": 10}, authored=True)
+    return total
 
 
 def contribution_calendar() -> tuple[int, list[dict[str, Any]], str, str]:
@@ -765,6 +893,32 @@ def generate_github_assets() -> None:
     )
 
 
+def _all_recent_entries_expired(entries: list[str], cutoff: date) -> bool:
+    """A displayed UTC day proves expiry only if it entirely precedes the cutoff day."""
+    for entry in entries:
+        match = re.search(r" — (\d{4}-\d{2}-\d{2})$", entry)
+        if match is None:
+            return False
+        try:
+            if date.fromisoformat(match.group(1)) >= cutoff:
+                return False
+        except ValueError:
+            return False
+    return bool(entries)
+
+
+def _reject_empty_regression(readme: str, section: str, lines: list[str]) -> None:
+    empty = {"notable": EMPTY_NOTABLE, "contrib": EMPTY_RECENT}.get(section)
+    if empty is None or lines != [empty]:
+        return
+    start, end = SECTIONS[section]
+    if start in readme and end in readme:
+        prior = readme.split(start, 1)[1].split(end, 1)[0]
+        entries = [line for line in prior.splitlines() if line.startswith("- ")]
+        if entries and not (section == "contrib" and _all_recent_entries_expired(entries, _recent_cutoff().date())):
+            raise RuntimeError(f"GitHub {section} unexpectedly empty; retain prior verified snapshot")
+
+
 def main() -> int:
     readme = README_PATH.read_text(encoding="utf-8")
     updated = readme
@@ -782,6 +936,7 @@ def main() -> int:
                 lines = loader(excluded_keys=notable_keys)
             else:
                 lines = loader()
+            _reject_empty_regression(readme, section, lines)
             updated = update_section(updated, section, lines)
             print(f"updated {section}: {len(lines)} item(s)")
         except Exception as exc:
