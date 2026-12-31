@@ -82,9 +82,11 @@ jobs:
           git diff --exit-code -- README.md
 
   update:
-    # Owner opt-in and a repository-only fine-grained PR token are required.
-    # PAT-created PRs can trigger ordinary validation without the native
-    # workflow-token PR approval prompt; this job never approves or merges.
+    # Owner opt-in and an approved PR token (fine-grained repo-only or
+    # classic public_repo) are required. PAT-created PRs can trigger ordinary
+    # validation without the native workflow-token PR approval prompt.
+    # Statistics are snapshots from the last substantive README refresh;
+    # stats-only changes do not open PRs. This job never approves or merges.
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.PROFILE_REFRESH_PR_ENABLED == 'true'
     needs: validate
     runs-on: ubuntu-latest
@@ -103,14 +105,24 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Generate profile content and open ordinary refresh PR
+      - name: Generate and qualify substantive profile refresh
+        id: prepare
         env:
           PYTHONDONTWRITEBYTECODE: "1"
           GH_TOKEN: ${{ github.token }}
-          PROFILE_REFRESH_PR_TOKEN: ${{ secrets.PROFILE_REFRESH_PR_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_USER: luceat-lux-vestra
           BLOG_FEED: https://blog.ox0.uk/rss/
           BLOG_SOURCE_REPO: luceat-lux-vestra/ox0-blog
           BLOG_SOURCE_REF: main
-        run: python scripts/publish_profile_refresh.py
+        run: python scripts/publish_profile_refresh.py prepare
+
+      - name: Open ordinary refresh PR from qualified content
+        if: steps.prepare.outputs.publish == 'true'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PROFILE_REFRESH_PR_TOKEN: ${{ secrets.PROFILE_REFRESH_PR_TOKEN }}
+          PROFILE_REFRESH_PREPARED_DIGEST: ${{ steps.prepare.outputs.digest }}
+        run: python scripts/publish_profile_refresh.py publish

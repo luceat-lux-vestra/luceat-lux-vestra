@@ -13,6 +13,7 @@ SHA = "a" * 40
 OTHER = "b" * 40
 BRANCH = "automation/profile-refresh-41-1"
 DUMMY_PAT = "github_pat_INERT_TEST_FIXTURE"
+DUMMY_CLASSIC_PAT = "ghp_INERT_CLASSIC_FIXTURE"
 
 
 def pr(number=25, branch="docs/profile", managed=False):
@@ -37,6 +38,12 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("pull-requests: read", push)
         self.assertNotIn("pull-requests: write", push)
         self.assertIn("PROFILE_REFRESH_PR_TOKEN: ${{ secrets.PROFILE_REFRESH_PR_TOKEN }}", push)
+        generate, publication = workflow.split("- name: Generate and qualify substantive profile refresh", 1)[1].split("- name: Open ordinary refresh PR", 1)
+        self.assertNotIn("PROFILE_REFRESH_PR_TOKEN", generate)
+        self.assertIn("publish_profile_refresh.py prepare", generate)
+        self.assertIn("steps.prepare.outputs.publish == 'true'", publication)
+        self.assertIn("PROFILE_REFRESH_PR_TOKEN: ${{ secrets.PROFILE_REFRESH_PR_TOKEN }}", publication)
+        self.assertIn("publish_profile_refresh.py publish", publication)
 
 
 class PreflightTests(unittest.TestCase):
@@ -78,6 +85,13 @@ class PreflightTests(unittest.TestCase):
         human = pr(branch="docs/profile")
         human["user"]["login"] = refresh.OWNER
         self.assertFalse(refresh.pr_shape(human))
+
+    def test_missing_or_nonstring_reserved_owner_is_unverified(self):
+        for login in (None, 42, {}):
+            managed = pr(branch=BRANCH, managed=True)
+            managed["user"]["login"] = login
+            with self.subTest(login=login), self.assertRaisesRegex(RuntimeError, "unverified ownership"):
+                refresh.pr_shape(managed)
 
     def test_managed_pr_with_unrelated_change_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "unexpected paths"):
@@ -137,10 +151,24 @@ class PatScopeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "expected account"):
                 refresh.verify_pat_owner(DUMMY_PAT)
         with patch.object(refresh.subprocess, "check_output") as call:
-            for bad in ("", "ghp_classic", "github_pat_BAD TOKEN"):
-                with self.assertRaisesRegex(RuntimeError, "fine-grained"):
+            for bad in ("", "ghp_", "github_pat_", "ghp_BAD TOKEN", "github_pat_BAD TOKEN", "unapproved_prefix"):
+                with self.assertRaisesRegex(RuntimeError, "approved classic public_repo or fine-grained"):
                     refresh.verify_pat_owner(bad)
             call.assert_not_called()
+
+
+    def test_classic_pat_uses_same_fixed_owner_and_separate_pr_environment(self):
+        with patch.object(refresh.subprocess, "check_output", return_value=(refresh.OWNER + "\n").encode()) as identity:
+            refresh.verify_pat_owner(DUMMY_CLASSIC_PAT)
+            identity.assert_called_once()
+            self.assertEqual(identity.call_args.kwargs["env"]["GH_TOKEN"], DUMMY_CLASSIC_PAT)
+            self.assertNotIn(DUMMY_CLASSIC_PAT, identity.call_args.args[0])
+        body = b'HTTP/2.0 201 Created\nContent-Type: application/json\r\n\r\n{"number":41}'
+        with patch.object(refresh.subprocess, "check_output", return_value=body) as post:
+            self.assertEqual(refresh.create_profile_pr(BRANCH, DUMMY_CLASSIC_PAT), {"number": 41})
+            post.assert_called_once()
+            self.assertEqual(post.call_args.kwargs["env"]["GH_TOKEN"], DUMMY_CLASSIC_PAT)
+            self.assertNotIn(DUMMY_CLASSIC_PAT, post.call_args.args[0])
 
 
 class PrCreationReceiptTests(unittest.TestCase):
@@ -357,7 +385,8 @@ class LocalGitTests(unittest.TestCase):
 
         with patch.object(refresh, "preflight", return_value=True), \
                 patch.object(refresh, "create_profile_pr", side_effect=create_pr) as post:
-            refresh.publish(self.base, refresh.changed_generated_files(), BRANCH, DUMMY_PAT)
+            refresh.publish(self.base, refresh.changed_generated_files(), BRANCH, DUMMY_PAT,
+                            refresh.generated_digest(self.base, refresh.changed_generated_files()))
             post.assert_called_once_with(BRANCH, DUMMY_PAT)
         candidate = self.git("rev-parse", "HEAD").strip()
         self.assertNotEqual(candidate, self.base)
@@ -387,7 +416,8 @@ class LocalGitTests(unittest.TestCase):
                 patch.object(refresh, "create_profile_pr", side_effect=refresh.PrCreationRejected("HTTP 422")) as post, \
                 patch.object(refresh, "paginated", return_value=iter([])) as lookup:
             with self.assertRaises(refresh.PrCreationRejected):
-                refresh.publish(self.base, refresh.changed_generated_files(), BRANCH, DUMMY_PAT)
+                refresh.publish(self.base, refresh.changed_generated_files(), BRANCH, DUMMY_PAT,
+                            refresh.generated_digest(self.base, refresh.changed_generated_files()))
             post.assert_called_once_with(BRANCH, DUMMY_PAT)
             lookup.assert_called_once()
             query = lookup.call_args.args[0]
@@ -408,7 +438,8 @@ class LocalGitTests(unittest.TestCase):
                 patch.object(refresh, "create_profile_pr", side_effect=RuntimeError("uncertain transport")), \
                 patch.object(refresh, "paginated") as lookup:
             with self.assertRaisesRegex(RuntimeError, "uncertain"):
-                refresh.publish(self.base, refresh.changed_generated_files(), BRANCH, DUMMY_PAT)
+                refresh.publish(self.base, refresh.changed_generated_files(), BRANCH, DUMMY_PAT,
+                            refresh.generated_digest(self.base, refresh.changed_generated_files()))
             lookup.assert_not_called()
         original = self.git("rev-parse", "HEAD").strip()
         ref = f"refs/heads/{BRANCH}"
@@ -430,46 +461,132 @@ class LocalGitTests(unittest.TestCase):
         self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", ref).strip(), moved)
         self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", "refs/heads/main").strip(), self.base)
 
-    def test_entrypoint_pat_removed_before_children_and_wrong_owner_never_publishes(self):
-        env = {"GITHUB_REPOSITORY": refresh.REPOSITORY, "GITHUB_REF": refresh.BASE_REF,
-               "GITHUB_SHA": self.base, "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "1",
-               refresh.PAT_SECRET: DUMMY_PAT, "GH_TOKEN": "native-fixture", "GITHUB_TOKEN": "native-fixture"}
-        def check_native(*_args):
-            self.assertNotIn(refresh.PAT_SECRET, os.environ)
-            self.assertEqual(os.environ["GH_TOKEN"], "native-fixture")
-            self.assertEqual(os.environ["GITHUB_TOKEN"], "native-fixture")
-        with patch.dict(os.environ, env), patch.object(refresh, "preflight", side_effect=lambda *_: (check_native(), True)[1]), \
-                patch.object(refresh, "run", side_effect=check_native) as generators, \
-                patch.object(refresh, "changed_generated_files", return_value=["README.md"]), \
+    def step_env(self):
+        return {"GITHUB_REPOSITORY": refresh.REPOSITORY, "GITHUB_REF": refresh.BASE_REF,
+                "GITHUB_SHA": self.base, "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "1",
+                "GH_TOKEN": "native-fixture", "GITHUB_TOKEN": "native-fixture",
+                "GITHUB_OUTPUT": str(self.root / "prepare-output")}
+
+    def check_native(self, *_args):
+        self.assertNotIn(refresh.PAT_SECRET, os.environ)
+        self.assertEqual(os.environ["GH_TOKEN"], "native-fixture")
+        self.assertEqual(os.environ["GITHUB_TOKEN"], "native-fixture")
+
+    def prepare_digest(self, generator):
+        with patch.dict(os.environ, self.step_env()), patch.object(refresh, "preflight", return_value=True), \
+                patch.object(refresh, "run", side_effect=generator) as commands, \
+                patch.object(refresh, "verify_pat_owner") as identity, patch.object(refresh, "publish") as publish:
+            refresh.prepare()
+            self.assertEqual(commands.call_count, 3)
+            identity.assert_not_called()
+            publish.assert_not_called()
+        output = dict(line.split("=", 1) for line in (self.root / "prepare-output").read_text().splitlines())
+        self.assertEqual(output["publish"], "true")
+        self.assertRegex(output["digest"], r"^[0-9a-f]{64}$")
+        return output["digest"]
+
+    def test_prepare_rejects_pat_environment_before_any_child(self):
+        env = {**self.step_env(), refresh.PAT_SECRET: DUMMY_PAT}
+        with patch.dict(os.environ, env), patch.object(refresh, "git") as git, patch.object(refresh, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "must not be present"):
+                refresh.prepare()
+            git.assert_not_called()
+            run.assert_not_called()
+
+    def test_publication_only_secret_removed_and_wrong_owner_never_publishes(self):
+        def generator(*args):
+            self.check_native()
+            if args[-1] == "scripts/update_profile.py":
+                Path("README.md").write_text(self.readme.replace("old", "genuine content"))
+        digest = self.prepare_digest(generator)
+        env = {**self.step_env(), refresh.PAT_SECRET: DUMMY_PAT, refresh.PREPARED_DIGEST: digest}
+        def guard(*_args):
+            self.check_native()
+            return True
+        with patch.dict(os.environ, env), patch.object(refresh, "preflight", side_effect=guard), \
+                patch.object(refresh, "run") as run, \
                 patch.object(refresh, "verify_pat_owner", side_effect=RuntimeError("wrong owner")) as identity, \
                 patch.object(refresh, "publish") as publish:
             with self.assertRaisesRegex(RuntimeError, "wrong owner"):
-                refresh.main()
-            self.assertEqual(generators.call_count, 3)
+                refresh.publish_prepared()
+            run.assert_not_called()  # no generators during publication
             identity.assert_called_once_with(DUMMY_PAT)
             publish.assert_not_called()
-        with patch.dict(os.environ, env), patch.object(refresh, "preflight", return_value=True), \
-                patch.object(refresh, "run", side_effect=check_native), \
-                patch.object(refresh, "changed_generated_files", return_value=["README.md"]), \
-                patch.object(refresh, "verify_pat_owner") as identity, patch.object(refresh, "publish") as publish:
-            refresh.main()
+        with patch.dict(os.environ, env), patch.object(refresh, "preflight", side_effect=guard), \
+                patch.object(refresh, "run") as run, patch.object(refresh, "verify_pat_owner") as identity, \
+                patch.object(refresh, "publish") as publish:
+            refresh.publish_prepared()
+            run.assert_not_called()
             identity.assert_called_once_with(DUMMY_PAT)
-            publish.assert_called_once_with(self.base, ["README.md"], BRANCH, DUMMY_PAT)
+            publish.assert_called_once_with(self.base, ["README.md"], BRANCH, DUMMY_PAT, digest)
+
+    def test_self_generated_metrics_only_no_publication_even_when_stats_change(self):
+        stats = Path("assets/github-stats-light.svg")
+
+        def self_metric_change(*args):
+            self.check_native()
+            if args[-1] == "scripts/render_github_overview.py":
+                stats.write_text('<svg xmlns="http://www.w3.org/2000/svg"><text>101</text></svg>')
+
+        with patch.dict(os.environ, self.step_env()), patch.object(refresh, "preflight", return_value=True), \
+                patch.object(refresh, "run", side_effect=self_metric_change), \
+                patch.object(refresh, "verify_pat_owner") as identity, patch.object(refresh, "publish") as publish:
+            refresh.prepare()
+            identity.assert_not_called()
+            publish.assert_not_called()
+        self.assertEqual((self.root / "prepare-output").read_text(), "publish=false\n")
+        self.assertEqual(refresh.changed_generated_files(), [str(stats)])
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
+        with self.assertRaisesRegex(RuntimeError, "substantive"):
+            refresh.publish(self.base, [str(stats)], BRANCH, DUMMY_CLASSIC_PAT, "a" * 64)
+
+    def test_substantive_readme_change_carries_stats_snapshot_in_same_pr(self):
+        stats = Path("assets/github-stats-light.svg")
+
+        def substantive_and_stats(*args):
+            self.check_native()
+            if args[-1] == "scripts/update_profile.py":
+                Path("README.md").write_text(self.readme.replace("old", "genuine article update"))
+            if args[-1] == "scripts/render_github_overview.py":
+                stats.write_text('<svg xmlns="http://www.w3.org/2000/svg"><text>101</text></svg>')
+
+        digest = self.prepare_digest(substantive_and_stats)
+        env = {**self.step_env(), refresh.PAT_SECRET: DUMMY_CLASSIC_PAT, refresh.PREPARED_DIGEST: digest}
+        with patch.dict(os.environ, env), patch.object(refresh, "preflight", return_value=True), \
+                patch.object(refresh, "verify_pat_owner") as identity, patch.object(refresh, "publish") as publish:
+            refresh.publish_prepared()
+            identity.assert_called_once_with(DUMMY_CLASSIC_PAT)
+            publish.assert_called_once_with(self.base, ["README.md", str(stats)], BRANCH, DUMMY_CLASSIC_PAT, digest)
+
+    def test_changed_bytes_between_steps_are_rejected_before_any_publication(self):
+        def generator(*args):
+            if args[-1] == "scripts/update_profile.py":
+                Path("README.md").write_text(self.readme.replace("old", "genuine content"))
+        digest = self.prepare_digest(generator)
+        Path("README.md").write_text(self.readme.replace("old", "changed after preparation"))
+        env = {**self.step_env(), refresh.PAT_SECRET: DUMMY_PAT, refresh.PREPARED_DIGEST: digest}
+        with patch.dict(os.environ, env), patch.object(refresh, "verify_pat_owner") as identity, \
+                patch.object(refresh, "publish") as publish:
+            with self.assertRaisesRegex(RuntimeError, "Prepared generated content changed"):
+                refresh.publish_prepared()
+            identity.assert_not_called()
+            publish.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "Staged generated content changed"):
+            refresh.publish(self.base, ["README.md"], BRANCH, DUMMY_PAT, digest)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
 
     def test_entrypoint_defers_and_noop_without_publication(self):
-        env = {"GITHUB_REPOSITORY": refresh.REPOSITORY, "GITHUB_REF": refresh.BASE_REF,
-               "GITHUB_SHA": self.base, "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "1",
-               refresh.PAT_SECRET: DUMMY_PAT, "GH_TOKEN": "native-fixture", "GITHUB_TOKEN": "native-fixture"}
-        with patch.dict(os.environ, env), patch.object(refresh, "preflight", return_value=False), \
+        with patch.dict(os.environ, self.step_env()), patch.object(refresh, "preflight", return_value=False), \
                 patch.object(refresh, "run") as run, patch.object(refresh, "publish") as publish:
-            refresh.main()
+            refresh.prepare()
             run.assert_not_called()
             publish.assert_not_called()
-        with patch.dict(os.environ, env), patch.object(refresh, "preflight", return_value=True), \
+        with patch.dict(os.environ, self.step_env()), patch.object(refresh, "preflight", return_value=True), \
                 patch.object(refresh, "run") as run, patch.object(refresh, "publish") as publish:
-            refresh.main()
+            refresh.prepare()
             self.assertEqual(run.call_count, 3)
             publish.assert_not_called()
+        self.assertEqual((self.root / "prepare-output").read_text(), "publish=false\npublish=false\n")
 
 
 if __name__ == "__main__":
