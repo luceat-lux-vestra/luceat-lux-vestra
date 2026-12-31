@@ -185,10 +185,10 @@ Automatically selected from public upstream issues and pull requests: up to one 
 ### Recent Contributions
 
 <!-- OSS-CONTRIBUTIONS:START -->
-- **PR · Commented · Reviewed · Review Comment** · [usebruno/bruno-vscode#126: Fix: proxy settings not working — use proxy agents, parse system env vars, remove hardcoded defaults](https://github.com/usebruno/bruno-vscode/pull/126) — 2026-12-24
-- **PR** · [usebruno/bruno-vscode#258: ci: run unit tests on Windows and macOS](https://github.com/usebruno/bruno-vscode/pull/258) — 2026-12-24
-- **Issue** · [mermaid-js/mermaid#7565: Labels not visible in JCEF (IntelliJ) when Mermaid uses `foreignObject` HTML labels](https://github.com/mermaid-js/mermaid/issues/7565) — 2026-12-17
 - **Issue** · [usebruno/bruno#10247: gRPC reflection discovery remains pending when the server does not respond; no exposed cancellation](https://github.com/usebruno/bruno/issues/10247) — 2026-12-15
+- **PR** · [usebruno/bruno-vscode#258: ci: run unit tests on Windows and macOS](https://github.com/usebruno/bruno-vscode/pull/258) — 2026-12-14
+- **PR · Commented** · [gateixeira/live-actions#31: Support provider-neutral external checks and commit statuses](https://github.com/gateixeira/live-actions/pull/31) — 2026-12-14
+- **PR · Commented · Reviewed · Review Comment** · [usebruno/bruno-vscode#126: Fix: proxy settings not working — use proxy agents, parse system env vars, remove hardcoded defaults](https://github.com/usebruno/bruno-vscode/pull/126) — 2026-12-13
 - **Commented on Issue** · [usebruno/bruno#8576: System Proxy (PAC) mode is ~2s slower per request due to myIpAddress() calling out to 8.8.8.8:53](https://github.com/usebruno/bruno/issues/8576) — 2026-09-15
 - **Commented on Issue** · [spring-projects/spring-tools#1889: \[Question\] Any plans to support Zed editor?](https://github.com/spring-projects/spring-tools/issues/1889) — 2026-09-02
 <!-- OSS-CONTRIBUTIONS:END -->

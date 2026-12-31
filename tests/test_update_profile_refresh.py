@@ -2,6 +2,7 @@ import io
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -77,6 +78,35 @@ class ProfileRefreshTest(unittest.TestCase):
                 self.assertEqual(update_profile.main(), 1)
                 assets.assert_not_called()
                 self.assertEqual(self.readme_path.read_text(encoding="utf-8"), README)
+
+    def test_expired_recent_snapshot_can_be_replaced_with_verified_empty(self):
+        expired = README.replace("- old contribution", "- verified old contribution — 2025-12-31")
+        self.readme_path.write_text(expired, encoding="utf-8")
+        with (
+            patch.object(update_profile, "README_PATH", self.readme_path),
+            patch.object(update_profile, "_recent_cutoff",
+                         return_value=datetime(2026, 1, 1, tzinfo=timezone.utc)),
+            patch.object(update_profile, "latest_writing", return_value=["- new writing"]),
+            patch.object(update_profile, "notable_external_contributions", return_value=(["- new notable"], set())),
+            patch.object(update_profile, "external_contributions", return_value=[update_profile.EMPTY_RECENT]),
+            patch.object(update_profile, "generate_github_assets") as assets,
+        ):
+            self.assertEqual(update_profile.main(), 0)
+        assets.assert_called_once_with()
+        actual = self.readme_path.read_text(encoding="utf-8")
+        self.assertIn(update_profile.EMPTY_RECENT, actual)
+        self.assertIn("- new writing", actual)
+        self.assertNotIn("verified old contribution", actual)
+
+    def test_empty_prior_day_mixed_or_malformed_is_still_unverified(self):
+        cutoff = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+        for prior in ("- not expired — 2026-01-01",
+                      "- expired — 2025-12-31\n- recent — 2026-01-02",
+                      "- missing date", "- impossible — 2025-02-30"):
+            with self.subTest(prior=prior), patch.object(update_profile, "_recent_cutoff", return_value=cutoff):
+                readme = README.replace("- old contribution", prior)
+                with self.assertRaises(RuntimeError):
+                    update_profile._reject_empty_regression(readme, "contrib", [update_profile.EMPTY_RECENT])
 
     def test_upstream_failure_is_not_green_and_preserves_readme(self):
         stderr = io.StringIO()

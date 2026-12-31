@@ -11,7 +11,7 @@ import sys
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -312,7 +312,7 @@ def _verified_user_activity(
                 if not timestamp:
                     continue
                 notes.add(note)
-                last_activity = max(last_activity, timestamp)
+                last_activity = max(last_activity, _activity_timestamp(timestamp).isoformat())
             if len(batch) < 100:
                 break
         else:
@@ -576,14 +576,18 @@ def _recent_cutoff() -> datetime:
     return datetime.now(timezone.utc) - timedelta(days=RECENT_CONTRIBUTION_DAYS)
 
 
-def _is_recent(timestamp: str, cutoff: datetime) -> bool:
+def _activity_timestamp(timestamp: str) -> datetime:
     try:
-        value = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-    except (AttributeError, ValueError) as exc:
+        value = datetime.fromisoformat(timestamp)
+    except (TypeError, ValueError) as exc:
         raise RuntimeError("GitHub contribution timestamp is invalid") from exc
     if value.tzinfo is None:
         raise RuntimeError("GitHub contribution timestamp has no timezone")
-    return value >= cutoff
+    return value.astimezone(timezone.utc)
+
+
+def _is_recent(timestamp: str, cutoff: datetime) -> bool:
+    return _activity_timestamp(timestamp) >= cutoff
 
 
 def external_contributions(
@@ -609,6 +613,9 @@ def external_contributions(
                 continue
             if item["key"] in authored:
                 raise RuntimeError("GitHub authored searches repeated an identity across types")
+            # Thread updates may belong to someone else. Authoring the thread
+            # is verified owner activity; only verified owner collaboration can advance it.
+            item["updated_at"] = _activity_timestamp(raw.get("created_at")).isoformat()
             authored[item["key"]] = item
 
     # A failed search or verification is not "no activity". Abort the refresh
@@ -620,7 +627,10 @@ def external_contributions(
             if baseline["kind"] != item["kind"]:
                 raise RuntimeError("GitHub authored and collaboration searches disagree on thread type")
             baseline["notes"].update(item["notes"])
-            baseline["updated_at"] = max(baseline["updated_at"], item["updated_at"])
+            baseline["updated_at"] = max(
+                _activity_timestamp(baseline["updated_at"]),
+                _activity_timestamp(item["updated_at"]),
+            ).isoformat()
 
     # Preserve four authored slots, then up to two distinct collaboration-only
     # threads. Sort the combined display by verified recent activity.
@@ -852,6 +862,20 @@ def generate_github_assets() -> None:
     )
 
 
+def _all_recent_entries_expired(entries: list[str], cutoff: date) -> bool:
+    """A displayed UTC day proves expiry only if it entirely precedes the cutoff day."""
+    for entry in entries:
+        match = re.search(r" — (\d{4}-\d{2}-\d{2})$", entry)
+        if match is None:
+            return False
+        try:
+            if date.fromisoformat(match.group(1)) >= cutoff:
+                return False
+        except ValueError:
+            return False
+    return bool(entries)
+
+
 def _reject_empty_regression(readme: str, section: str, lines: list[str]) -> None:
     empty = {"notable": EMPTY_NOTABLE, "contrib": EMPTY_RECENT}.get(section)
     if empty is None or lines != [empty]:
@@ -859,7 +883,8 @@ def _reject_empty_regression(readme: str, section: str, lines: list[str]) -> Non
     start, end = SECTIONS[section]
     if start in readme and end in readme:
         prior = readme.split(start, 1)[1].split(end, 1)[0]
-        if any(line.startswith("- ") for line in prior.splitlines()):
+        entries = [line for line in prior.splitlines() if line.startswith("- ")]
+        if entries and not (section == "contrib" and _all_recent_entries_expired(entries, _recent_cutoff().date())):
             raise RuntimeError(f"GitHub {section} unexpectedly empty; retain prior verified snapshot")
 
 

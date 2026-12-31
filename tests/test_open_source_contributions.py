@@ -15,6 +15,7 @@ def issue(repo, number, *, pr=False, updated="2026-10-20T00:00:00Z"):
         "title": f"Work {number}",
         "html_url": f"https://github.com/{repo}/{'pull' if pr else 'issues'}/{number}",
         "updated_at": updated,
+        "created_at": updated,
         "user": {"login": USER},
     }
     if pr:
@@ -141,7 +142,7 @@ class CollaborationSearchTest(unittest.TestCase):
             {"total_count": 102, "incomplete_results": False, "items": items[:2]},
         ):
             api, _ = mock_api(authored_issues=items)
-            def unstable(path, params=None):
+            def unstable(path, params=None, *, response=response, api=api):
                 if path == "/search/issues" and params.get("page") == 2:
                     return response
                 return api(path, params)
@@ -152,6 +153,40 @@ class CollaborationSearchTest(unittest.TestCase):
     def test_search_rejects_wrong_author(self):
         raw = {**issue("external/project", 7), "user": {"login": "different-user"}}
         api, _ = mock_api(authored_issues=[raw])
+        with patch.object(subject, "github_json", side_effect=api):
+            with self.assertRaises(RuntimeError):
+                subject.external_contributions()
+
+    def test_authored_thread_update_by_other_user_not_recent_owner_activity(self):
+        old = issue("external/project", 9, updated="2026-12-20T00:00:00Z")
+        old["created_at"] = "2024-06-01T00:00:00Z"
+        api, _ = mock_api(authored_issues=[old], commented_issues=[old], details={
+            ("external/project", 9, "issues", "comments"): [
+                comment("2026-12-20T00:00:00Z", user="another"),
+                comment("2025-12-30T00:00:00Z"),
+            ]
+        })
+        with patch.object(subject, "github_json", side_effect=api):
+            self.assertEqual(subject.external_contributions(), [subject.EMPTY_RECENT])
+
+    def test_old_authored_thread_uses_latest_verified_owner_comment(self):
+        old = issue("external/project", 9, updated="2026-12-20T00:00:00Z")
+        old["created_at"] = "2024-06-01T00:00:00Z"
+        api, _ = mock_api(authored_issues=[old], commented_issues=[old], details={
+            ("external/project", 9, "issues", "comments"): [
+                comment("2026-12-20T00:00:00Z", user="another"),
+                comment("2026-08-30T00:00:00Z"),
+            ]
+        })
+        with patch.object(subject, "github_json", side_effect=api):
+            lines = subject.external_contributions()
+        self.assertIn("— 2026-08-30", lines[0])
+        self.assertNotIn("2026-12-20", lines[0])
+
+    def test_authored_baseline_missing_creation_is_unverified(self):
+        bad = issue("external/project", 9)
+        bad.pop("created_at")
+        api, _ = mock_api(authored_issues=[bad])
         with patch.object(subject, "github_json", side_effect=api):
             with self.assertRaises(RuntimeError):
                 subject.external_contributions()
