@@ -1,5 +1,7 @@
 import re
+import json
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 from functools import partial
 from unittest.mock import patch
@@ -71,6 +73,9 @@ def mock_api(*, authored_issues=(), authored_prs=(), commented_issues=(), commen
 
 class CollaborationSearchTest(unittest.TestCase):
     def setUp(self):
+        auth = patch.object(subject, "TOKEN", "")
+        auth.start()
+        self.addCleanup(auth.stop)
         clock = patch.object(subject, "_recent_cutoff", create=True,
                              return_value=datetime(2026, 1, 1, tzinfo=timezone.utc))
         clock.start()
@@ -716,6 +721,224 @@ class CollaborationSearchTest(unittest.TestCase):
             len([path for path, _ in calls if "/issues/" in path and path.endswith("/comments")]),
             8,
         )
+
+
+def row(number, *, pr=False):
+    repo = "external/project"
+    item = {
+        "repository_url": f"https://api.github.com/repos/{repo}",
+        "number": number,
+        "html_url": f"https://github.com/{repo}/{'pull' if pr else 'issues'}/{number}",
+        "user": {"login": USER},
+    }
+    if pr:
+        item["pull_request"] = {"url": f"https://api.github.com/repos/{repo}/pulls/{number}"}
+    return item
+
+
+def receipt(*items, total=None, incomplete=False):
+    return {
+        "total_count": len(items) if total is None else total,
+        "incomplete_results": incomplete,
+        "items": list(items),
+    }
+
+
+class PublicIssueSearchFallbackTest(unittest.TestCase):
+    def setUp(self):
+        for name, value in (
+            ("TOKEN", "inert-authenticated-transport"),
+            ("_public_issue_queries", set()),
+            ("_public_issue_requests", 0),
+            ("_public_issue_failed", False),
+        ):
+            guard = patch.object(subject, name, value, create=True)
+            guard.start()
+            self.addCleanup(guard.stop)
+        self.params = {"q": f"author:{USER} is:issue is:public -user:{USER}",
+                       "sort": "created", "order": "desc", "per_page": 1, "page": 1}
+
+    def test_native_typed_pr_mismatch_recovers_one_public_typed_page(self):
+        with (
+            patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))) as native,
+            patch.object(subject, "public_github_json", return_value=receipt(row(2))) as public,
+        ):
+            self.assertEqual(subject._search_page("issue", self.params, authored=True), (1, [row(2)]))
+        native.assert_called_once_with("/search/issues", self.params)
+        public.assert_called_once_with("/search/issues", {
+            **self.params, "q": self.params["q"].replace("is:issue", "type:issue")
+        })
+        self.assertEqual(subject._public_issue_requests, 1)
+
+    def test_mixed_native_page_is_discarded_not_combined_with_public(self):
+        params = {**self.params, "per_page": 2}
+        native_items = [row(1), row(2, pr=True)]
+        public_items = [row(3), row(4)]
+        with (
+            patch.object(subject, "github_json", return_value=receipt(*native_items)),
+            patch.object(subject, "public_github_json", return_value=receipt(*public_items)),
+        ):
+            self.assertEqual(subject._search_page("issue", params, authored=True), (2, public_items))
+
+    def test_native_type_mismatch_with_other_malformed_or_duplicate_rows_does_not_fallback(self):
+        params = {**self.params, "per_page": 2}
+        pr = row(1, pr=True)
+        for other in (pr, {**row(2), "html_url": "https://example.invalid/issue/2"},
+                      {**row(2), "user": {"login": "wrong"}}):
+            with (
+                self.subTest(other=other),
+                patch.object(subject, "github_json", return_value=receipt(pr, other)),
+                patch.object(subject, "public_github_json", return_value=receipt(row(3), row(4))) as public,
+            ):
+                with self.assertRaises(RuntimeError):
+                    subject._search_page("issue", params, authored=True)
+                public.assert_not_called()
+
+    def test_public_fallback_actual_transport_disables_authentication(self):
+        with (
+            patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
+            patch.object(subject, "request_bytes", return_value=json.dumps(receipt(row(2))).encode()) as request,
+        ):
+            self.assertEqual(subject._search_page("issue", self.params, authored=True), (1, [row(2)]))
+        url = request.call_args.args[0]
+        self.assertTrue(url.startswith("https://api.github.com/search/issues?"))
+        self.assertIn("type%3Aissue", url)
+        self.assertEqual(request.call_args.kwargs, {"authenticated": False})
+
+    def test_bad_public_count_or_incomplete_receipt_never_qualifies(self):
+        for response in (receipt(row(2), incomplete=True), receipt(row(2), total=0)):
+            with (
+                self.subTest(response=response),
+                patch.object(subject, "_public_issue_failed", False),
+                patch.object(subject, "_public_issue_queries", set()),
+                patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
+                patch.object(subject, "public_github_json", return_value=response) as public,
+            ):
+                with self.assertRaises(RuntimeError):
+                    subject._search_page("issue", self.params, authored=True)
+                with self.assertRaises(RuntimeError):
+                    subject._search_page("issue", self.params, authored=True)
+                public.assert_called_once()
+
+    def test_qualified_native_response_never_uses_public_fallback(self):
+        with (
+            patch.object(subject, "github_json", return_value=receipt(row(2))),
+            patch.object(subject, "public_github_json") as public,
+        ):
+            self.assertEqual(subject._search_page("issue", self.params, authored=True), (1, [row(2)]))
+        public.assert_not_called()
+
+    def test_fallback_transport_stays_public_across_qualified_pages(self):
+        with (
+            patch.object(subject, "github_json", return_value=receipt(row(1, pr=True), total=2)) as native,
+            patch.object(subject, "public_github_json",
+                         side_effect=[receipt(row(2), total=2), receipt(row(3), total=2)]) as public,
+        ):
+            self.assertEqual(subject._search_page("issue", self.params, authored=True), (2, [row(2)]))
+            self.assertEqual(subject._search_page("issue", {**self.params, "page": 2}, authored=True), (2, [row(3)]))
+        native.assert_called_once()
+        self.assertEqual(public.call_count, 2)
+
+    def test_native_page_two_type_mismatch_does_not_mix_populations(self):
+        with (
+            patch.object(subject, "github_json", side_effect=[
+                receipt(row(2), total=2), receipt(row(3, pr=True), total=2)]),
+            patch.object(subject, "public_github_json") as public,
+        ):
+            subject._search_page("issue", self.params, authored=True)
+            with self.assertRaises(RuntimeError):
+                subject._search_page("issue", {**self.params, "page": 2}, authored=True)
+        public.assert_not_called()
+
+    def test_incomplete_malformed_or_wrong_author_receipts_do_not_fallback(self):
+        invalid = [
+            receipt(row(1, pr=True), incomplete=True),
+            receipt(row(1, pr=True), total=0),
+            receipt({**row(1, pr=True), "pull_request": None}),
+            receipt({**row(1, pr=True), "user": {"login": "wrong"}}),
+            receipt({**row(1, pr=True), "html_url": row(1)["html_url"]}),
+        ]
+        for result in invalid:
+            with (
+                self.subTest(result=result),
+                patch.object(subject, "github_json", return_value=result),
+                patch.object(subject, "public_github_json") as public,
+            ):
+                with self.assertRaises(RuntimeError):
+                    subject._search_page("issue", self.params, authored=True)
+                public.assert_not_called()
+
+    def test_pr_wrong_kind_native_http_error_or_no_auth_do_not_retry(self):
+        with (
+            patch.object(subject, "github_json", return_value=receipt(row(1))),
+            patch.object(subject, "public_github_json") as public,
+        ):
+            with self.assertRaises(RuntimeError):
+                subject._search_page("pr", {**self.params, "q": self.params["q"].replace("is:issue", "is:pr")}, authored=True)
+            public.assert_not_called()
+        for code in (403, 429):
+            error = urllib.error.HTTPError("https://api.github.com/search/issues", code, "limited", {}, None)
+            with (
+                patch.object(subject, "github_json", side_effect=error),
+                patch.object(subject, "public_github_json") as public,
+            ):
+                with self.assertRaises(urllib.error.HTTPError):
+                    subject._search_page("issue", self.params, authored=True)
+                public.assert_not_called()
+        with (
+            patch.object(subject, "TOKEN", ""),
+            patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
+            patch.object(subject, "public_github_json") as public,
+        ):
+            with self.assertRaises(RuntimeError):
+                subject._search_page("issue", self.params, authored=True)
+            public.assert_not_called()
+
+    def test_fallback_is_never_used_for_non_public_or_unapproved_queries(self):
+        for q in (f"author:{USER} is:issue", f"author:{USER} is:issue is:private",
+                  f"author:{USER} is:issue is:public is:private",
+                  "author:another is:issue is:public"):
+            with (
+                self.subTest(q=q),
+                patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
+                patch.object(subject, "public_github_json") as public,
+            ):
+                with self.assertRaises(RuntimeError):
+                    subject._search_page("issue", {**self.params, "q": q}, authored=True)
+                public.assert_not_called()
+
+    def test_invalid_anonymous_response_stops_future_fallback(self):
+        with (
+            patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
+            patch.object(subject, "public_github_json", return_value=receipt(row(1, pr=True))) as public,
+        ):
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    subject._search_page("issue", self.params, authored=True)
+        public.assert_called_once()
+
+    def test_anonymous_rate_failure_stops_future_fallback(self):
+        error = urllib.error.HTTPError("https://api.github.com/search/issues", 403, "limited", {}, None)
+        with (
+            patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
+            patch.object(subject, "public_github_json", side_effect=error) as public,
+        ):
+            with self.assertRaises(urllib.error.HTTPError):
+                subject._search_page("issue", self.params, authored=True)
+            with self.assertRaises(RuntimeError):
+                subject._search_page("issue", self.params, authored=True)
+        public.assert_called_once()
+
+    def test_hard_per_process_anonymous_budget_refuses_excess(self):
+        with (
+            patch.object(subject, "_public_issue_requests", 5, create=True),
+            patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
+            patch.object(subject, "public_github_json", return_value=receipt(row(2))) as public,
+        ):
+            subject._search_page("issue", self.params, authored=True)
+            with self.assertRaises(RuntimeError):
+                subject._search_page("issue", self.params, authored=True)
+        public.assert_called_once()
 
 
 if __name__ == "__main__":

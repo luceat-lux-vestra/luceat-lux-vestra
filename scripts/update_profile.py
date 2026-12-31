@@ -195,6 +195,18 @@ def latest_writing() -> list[str]:
 
 COLLABORATION_SEARCH_LIMIT = 8
 COLLABORATION_PAGE_LIMIT = 3
+# The updater process can use up to six anonymous search requests; the
+# separate overview renderer uses at most two (one issue search per theme).
+# GitHub documents a shared anonymous search limit of 10/minute. A failure
+# never causes additional public retries in the same process.
+PUBLIC_ISSUE_SEARCH_LIMIT = 6
+_public_issue_queries: set[tuple[tuple[str, str | int], ...]] = set()
+_public_issue_requests = 0
+_public_issue_failed = False
+
+
+class _IssueSearchPRMismatch(RuntimeError):
+    """A canonical PR was returned by a query requesting issues only."""
 
 
 def _search_row_key(raw: Any, kind: str, *, authored: bool) -> tuple[str, int]:
@@ -231,9 +243,10 @@ def _search_row_key(raw: Any, kind: str, *, authored: bool) -> tuple[str, int]:
     return name.lower(), number
 
 
-def _search_page(kind: str, params: dict[str, str | int], *, authored: bool) -> tuple[int, list[dict[str, Any]]]:
+def _validate_search_page(
+    result: Any, kind: str, params: dict[str, str | int], *, authored: bool
+) -> tuple[int, list[dict[str, Any]]]:
     """Require an explicit complete search receipt; do not reinterpret mismatched rows."""
-    result = github_json("/search/issues", params)
     if not isinstance(result, dict) or result.get("incomplete_results") is not False:
         raise RuntimeError("GitHub search was incomplete or unverified")
     total = result.get("total_count")
@@ -246,12 +259,74 @@ def _search_page(kind: str, params: dict[str, str | int], *, authored: bool) -> 
     if len(rows) != expected:
         raise RuntimeError("GitHub search count contradicts page population")
     seen: set[tuple[str, int]] = set()
+    issue_pr_mismatch = False
     for raw in rows:
-        key = _search_row_key(raw, kind, authored=authored)
+        row_kind = kind
+        if kind == "issue" and isinstance(raw, dict) and "pull_request" in raw:
+            # Validate the contradictory row as a canonical PR. Inspect the
+            # whole page before authorizing a public fallback for type alone.
+            row_kind = "pr"
+            issue_pr_mismatch = True
+        key = _search_row_key(raw, row_kind, authored=authored)
         if key in seen:
             raise RuntimeError("GitHub search returned duplicate items")
         seen.add(key)
+    if issue_pr_mismatch:
+        raise _IssueSearchPRMismatch("GitHub issue search returned a pull request")
     return total, rows
+
+
+def _public_issue_params(params: dict[str, str | int]) -> dict[str, str | int]:
+    """Allow only the three existing public issue queries, with no widened scope."""
+    query = params.get("q")
+    terms = query.split() if isinstance(query, str) else []
+    authored = f"author:{USER}"
+    excluded = f"-user:{USER}"
+    issue_public = {"is:issue", "is:public"}
+    allowed = (
+        issue_public | {authored},
+        issue_public | {authored, excluded},
+        issue_public | {f"commenter:{USER}", excluded},
+    )
+    if len(terms) != len(set(terms)) or set(terms) not in allowed:
+        raise RuntimeError("Public issue search fallback scope is invalid")
+    return {**params, "q": " ".join("type:issue" if term == "is:issue" else term for term in terms)}
+
+
+def _public_issue_page(params: dict[str, str | int], *, authored: bool) -> tuple[int, list[dict[str, Any]]]:
+    global _public_issue_requests, _public_issue_failed
+    if _public_issue_failed or _public_issue_requests >= PUBLIC_ISSUE_SEARCH_LIMIT:
+        raise RuntimeError("Public issue search fallback unavailable or budget exhausted")
+    public_params = _public_issue_params(params)
+    _public_issue_requests += 1
+    try:
+        result = public_github_json("/search/issues", public_params)
+        return _validate_search_page(result, "issue", public_params, authored=authored)
+    except Exception:
+        # A denied, incomplete or otherwise unusable fallback is not a reason
+        # to keep attempting anonymous search in this process.
+        _public_issue_failed = True
+        raise
+
+
+def _search_page(kind: str, params: dict[str, str | int], *, authored: bool) -> tuple[int, list[dict[str, Any]]]:
+    # A qualified fallback population keeps a single transport across pages.
+    identity = tuple(sorted((key, value) for key, value in params.items() if key != "page"))
+    if kind == "issue" and identity in _public_issue_queries:
+        return _public_issue_page(params, authored=authored)
+    result = github_json("/search/issues", params)
+    try:
+        return _validate_search_page(result, kind, params, authored=authored)
+    except _IssueSearchPRMismatch:
+        # The hosted workflow token has returned real PRs for is:issue.
+        # Retry the equivalent PUBLIC query once without that credential,
+        # never mixing authenticated and anonymous pages of a population.
+        if kind != "issue" or not TOKEN or params.get("page", 1) != 1:
+            raise
+        print("GitHub issue search returned a pull request; attempting bounded public-only type:issue search")
+        qualified = _public_issue_page(params, authored=authored)
+        _public_issue_queries.add(identity)
+        return qualified
 
 
 def _external_thread(item: dict[str, Any]) -> dict[str, Any] | None:
