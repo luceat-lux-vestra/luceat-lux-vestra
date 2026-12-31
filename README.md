@@ -160,11 +160,11 @@ A living knowledge base of backend engineering, software architecture, distribut
 ### Recent Publications
 
 <!-- LATEST-WRITING:START -->
-- [Local LLM benchmark bonus 4: reading documentation versus actually building software](https://blog.ox0.uk/local-llm-benchmark-bonus-4-rust-feedback-context7-en/) — 2026-12-25
-- [Local LLM benchmark bonus 3: does changing Rust to Java change batch framework design and implementation?](https://blog.ox0.uk/local-llm-benchmark-bonus-3-java-batch-design-en/) — 2026-12-24
-- [Local LLM Coding Benchmark, Bonus 2: Designing and Implementing a Rust Batch Framework](https://blog.ox0.uk/local-llm-benchmark-bonus-2-rust-batch-design-en/) — 2026-12-24
-- [Ten Hard Problems, Two Very Different Coding Styles](https://blog.ox0.uk/muse-glimmer-1-5-sol-hard-coding-deathmatch-en/) — 2026-12-23
-- [Are Custom Rust Allocators Actually Faster? — An OxideBatch Workload Benchmark](https://blog.ox0.uk/rust-custom-allocators-oxidebatch-benchmark-en/) — 2026-11-22
+- [A Practical Guide to Local LLM Coding Agents — Basic Operation](https://blog.ox0.uk/local-llm-coding-agent-basic-operation-en/) — 2026-12-30
+- [How did a 30B model fare with a stronger tool-use workflow?](https://blog.ox0.uk/local-llm-benchmark-bonus-6-arkst-tool-evidence-en/) — 2026-12-29
+- [How close can a local model get to frontier coding on a real Rust project?](https://blog.ox0.uk/local-llm-benchmark-bonus-5-arkst-contract-feedback-en/) — 2026-12-28
+- [Review bots are adversarial readers, not merge authorities](https://blog.ox0.uk/review-bots-adversarial-readers-en/) — 2026-12-27
+- [Muse Glimmer 1.5 30B on an M1 Max: GGUF vs. QAD](https://blog.ox0.uk/muse-glimmer-1-5-30b-livecodebench-pilot-en/) — 2026-12-25
 <!-- LATEST-WRITING:END -->
 
 ---
@@ -176,21 +176,18 @@ A living knowledge base of backend engineering, software architecture, distribut
 Automatically selected from public upstream issues and pull requests: up to one recent verified upstream fix and three evidence-rich reports based on reproducibility, technical analysis, and empirical evidence; not manually pinned.
 
 <!-- OSS-NOTABLE:START -->
-- **Issue · Upstream fix** · [HotswapProjects/HotswapAgent#443: Not reloading i18n message bundles and mybatis xml mappers.](https://github.com/HotswapProjects/HotswapAgent/issues/443) — reported 2022-10-08 · [Fix PR #788](https://github.com/HotswapProjects/HotswapAgent/pull/788) merged 2026-12-03
-- **Issue** · [JetBrains/jcef#47: \[remote\] RemoteClient.dispose() skips process-global MessageRouter config cleanup](https://github.com/JetBrains/jcef/issues/47) — 2026-10-22
-- **Issue** · [zed-industries/zed#61865: Document highlights query only the first capable language server, so a secondary server's highlights never appear](https://github.com/zed-industries/zed/issues/61865) — 2026-07-29
-- **Issue** · [zed-industries/zed#61863: Inlay hint label parts drop the LSP command field, so hint-embedded actions can never be invoked](https://github.com/zed-industries/zed/issues/61863) — 2026-07-29
+_No evidence-rich external contributions identified yet._
 <!-- OSS-NOTABLE:END -->
 
 ### Recent Contributions
 
 <!-- OSS-CONTRIBUTIONS:START -->
-- **PR · Commented · Reviewed · Review Comment** · [usebruno/bruno-vscode#126: Fix: proxy settings not working — use proxy agents, parse system env vars, remove hardcoded defaults](https://github.com/usebruno/bruno-vscode/pull/126) — 2026-12-24
-- **PR** · [usebruno/bruno-vscode#258: ci: run unit tests on Windows and macOS](https://github.com/usebruno/bruno-vscode/pull/258) — 2026-12-24
-- **Issue** · [mermaid-js/mermaid#7565: Labels not visible in JCEF (IntelliJ) when Mermaid uses `foreignObject` HTML labels](https://github.com/mermaid-js/mermaid/issues/7565) — 2026-12-17
-- **Issue** · [usebruno/bruno#10247: gRPC reflection discovery remains pending when the server does not respond; no exposed cancellation](https://github.com/usebruno/bruno/issues/10247) — 2026-12-15
-- **Commented on Issue** · [usebruno/bruno#8576: System Proxy (PAC) mode is ~2s slower per request due to myIpAddress() calling out to 8.8.8.8:53](https://github.com/usebruno/bruno/issues/8576) — 2026-09-15
-- **Commented on Issue** · [spring-projects/spring-tools#1889: \[Question\] Any plans to support Zed editor?](https://github.com/spring-projects/spring-tools/issues/1889) — 2026-09-02
+- **Issue · Commented · Reviewed · Review Comment** · [usebruno/bruno-vscode#126: Fix: proxy settings not working — use proxy agents, parse system env vars, remove hardcoded defaults](https://github.com/usebruno/bruno-vscode/pull/126) — 2026-12-24
+- **Issue** · [usebruno/bruno-vscode#258: ci: run unit tests on Windows and macOS](https://github.com/usebruno/bruno-vscode/pull/258) — 2026-12-24
+- **Issue · Commented** · [gateixeira/live-actions#31: Support provider-neutral external checks and commit statuses](https://github.com/gateixeira/live-actions/pull/31) — 2026-12-14
+- **Issue** · [gateixeira/live-actions#30: Fix missed workflow run completion with optional reconciliation](https://github.com/gateixeira/live-actions/pull/30) — 2026-12-14
+- **Commented on PR** · [can1357/oh-my-pi#3175: fix(compaction): trigger /goal threshold on billed context, not post-prune estimate](https://github.com/can1357/oh-my-pi/pull/3175) — 2026-06-21
+- **Commented on PR** · [alacritty/alacritty#661: Remove the launcher and set the locale/current directory in alacritty](https://github.com/alacritty/alacritty/pull/661) — 2017-07-17
 <!-- OSS-CONTRIBUTIONS:END -->
 
 ---
