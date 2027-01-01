@@ -11,8 +11,10 @@ from urllib.parse import urlencode
 from xml.parsers import expat
 
 if __package__:
+    from .update_profile import TOKEN as NATIVE_API_TOKEN
     from .update_profile import github_json
 else:
+    from update_profile import TOKEN as NATIVE_API_TOKEN
     from update_profile import github_json
 
 REPOSITORY = "luceat-lux-vestra/luceat-lux-vestra"
@@ -83,6 +85,7 @@ def api(path):
         rf"repos/{re.escape(REPOSITORY)}/(?:git/ref/heads/main|pulls(?:/[1-9][0-9]*(?:/files)?)?)(?:\?[A-Za-z0-9_&=%+.-]+)?",
         path,
     ), "Unexpected GitHub inventory path")
+    require(NATIVE_API_TOKEN, "Native GitHub inventory token required")
     return github_json("/" + path)
 
 

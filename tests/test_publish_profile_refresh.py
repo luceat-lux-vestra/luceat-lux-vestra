@@ -160,7 +160,17 @@ class PreflightTests(unittest.TestCase):
             refresh.changed_pr_paths(original)
 
 
-class PatScopeTests(unittest.TestCase):
+class _GitHubCLIUnitTest(unittest.TestCase):
+    """Isolate mocked GitHub CLI requests from the machine's installed programs."""
+
+    def setUp(self):
+        """Supply a deterministic absolute CLI path while preserving resolver tests."""
+        resolver = patch.object(refresh.shutil, "which", return_value="/usr/bin/gh")
+        resolver.start()
+        self.addCleanup(resolver.stop)
+
+
+class PatScopeTests(_GitHubCLIUnitTest):
     """Verify that only the fixed GitHub identity and creation calls receive the PAT."""
     def test_executable_path_rejects_relative_or_missing_command(self):
         """Reject relative PATH resolutions before a subprocess can receive credentials."""
@@ -173,6 +183,29 @@ class PatScopeTests(unittest.TestCase):
                 refresh.executable_path("gh")
         with patch.object(refresh.shutil, "which", return_value="/usr/bin/gh"):
             self.assertEqual(refresh.executable_path("gh"), "/usr/bin/gh")
+
+    def test_executable_resolution_rejects_checkout_local_path(self):
+        """Reject an absolute executable selected from the checked-out source tree."""
+        with (
+            patch.object(refresh.shutil, "which", return_value=str(Path.cwd() / "fake-gh")),
+            self.assertRaisesRegex(RuntimeError, "inside checkout"),
+        ):
+            refresh.executable_path("gh")
+
+    def test_unqualified_branch_never_reaches_pr_creation_cli(self):
+        """Reject option switches, shell syntax and invalid generated branch names before execution."""
+        for branch in (
+            "--help", "main", "automation/profile-refresh-1-2;echo unexpected",
+            "automation/profile-refresh-1-2 --method DELETE", "automation/profile-refresh-1-2\n",
+            "automation/profile-refresh-$(echo x)-2", "automation/profile-refresh-0-2",
+        ):
+            with (
+                self.subTest(branch=branch),
+                patch.object(refresh.subprocess, "check_output") as output,
+                self.assertRaisesRegex(RuntimeError, "Invalid managed branch"),
+            ):
+                refresh.create_profile_pr(branch, DUMMY_PAT)
+            output.assert_not_called()
 
     def test_runner_denies_unapproved_commands_before_subprocess(self):
         """The publication helpers reject arbitrary executables and unrelated Git operations."""
@@ -191,7 +224,10 @@ class PatScopeTests(unittest.TestCase):
     def test_inventory_uses_only_fixed_https_repository_routes(self):
         """Avoid CLI command parsing while inventory uses the ordinary native token."""
         path = f"repos/{refresh.REPOSITORY}/pulls?state=open&base=main&per_page=100&page=1"
-        with patch.object(refresh, "github_json", return_value=[]) as fetch:
+        with (
+            patch.object(refresh, "NATIVE_API_TOKEN", NATIVE_TEST_CREDENTIAL),
+            patch.object(refresh, "github_json", return_value=[]) as fetch,
+        ):
             self.assertEqual(refresh.api(path), [])
             fetch.assert_called_once_with("/" + path)
         with (
@@ -199,6 +235,13 @@ class PatScopeTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "inventory path"),
         ):
             refresh.api("repos/other/project/pulls")
+        fetch.assert_not_called()
+        with (
+            patch.object(refresh, "NATIVE_API_TOKEN", ""),
+            patch.object(refresh, "github_json") as fetch,
+            self.assertRaisesRegex(RuntimeError, "Native GitHub inventory token required"),
+        ):
+            refresh.api(path)
         fetch.assert_not_called()
 
     def test_pat_identity_fixed_host_login_only_and_no_native_fallback(self):
@@ -243,7 +286,7 @@ class PatScopeTests(unittest.TestCase):
             self.assertNotIn(DUMMY_CLASSIC_PAT, post.call_args.args[0])
 
 
-class PrCreationReceiptTests(unittest.TestCase):
+class PrCreationReceiptTests(_GitHubCLIUnitTest):
     """Classify successful, explicitly rejected and uncertain HTTP receipts."""
     @staticmethod
     def response(status, body=b"{}"):
