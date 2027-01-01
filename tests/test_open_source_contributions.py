@@ -1124,6 +1124,34 @@ class YouTrackReportTest(unittest.TestCase):
         with patch.object(subject, "request_bytes", return_value=json.dumps([raw, youtrack_issue(2)]).encode()):
             self.assertIn("TEST-2", subject._youtrack_notable_report()[0])
 
+    def test_null_classification_is_ineligible(self):
+        """Explicit null Type or State must not mask other valid bug reports."""
+        for name in ("Type", "State"):
+            raw = youtrack_issue(3)
+            for field in raw["customFields"]:
+                if field["name"] == name:
+                    field["value"] = None
+            with (
+                self.subTest(name=name),
+                patch.object(subject, "request_bytes", return_value=json.dumps([raw, youtrack_issue(2)]).encode()),
+            ):
+                self.assertIn("TEST-2", subject._youtrack_notable_report()[0])
+
+    def test_duplicate_null_classification_and_missing_value_fail(self):
+        """Null is a value, not permission to accept duplicated or malformed fields."""
+        for fields in (
+            [{"name": "Type", "value": None}, {"name": "Type", "value": {"name": "Bug"}}],
+            [{"name": "State", "value": {"name": "Open"}}, {"name": "State", "value": None}],
+            [{"name": "Type"}],
+        ):
+            raw = {**youtrack_issue(), "customFields": fields}
+            with (
+                self.subTest(fields=fields),
+                patch.object(subject, "request_bytes", return_value=json.dumps([raw]).encode()),
+                self.assertRaises(RuntimeError),
+            ):
+                subject._youtrack_notable_report()
+
     def test_unknown_visibility_fails_closed(self):
         """Unknown visibility is not equivalent to explicitly restricted access."""
         raw = youtrack_issue(visibility="UnexpectedVisibility")

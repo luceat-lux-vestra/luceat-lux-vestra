@@ -521,22 +521,24 @@ def _youtrack_identity(raw: dict[str, Any], seen: set[str]) -> str:
     return identity
 
 
-def _youtrack_classification(raw: dict[str, Any]) -> dict[str, str]:
-    """Validate present Type and State fields; absent fields are ineligible."""
+def _youtrack_classification(raw: dict[str, Any]) -> dict[str, str | None]:
+    """Validate Type and State; absent and explicitly null fields are ineligible."""
     custom_fields = raw.get("customFields")
     if not isinstance(custom_fields, list):
         raise TypeError("YouTrack issue fields are invalid")
-    classification: dict[str, str] = {}
+    classification: dict[str, str | None] = {}
     for field in custom_fields:
         if not isinstance(field, dict):
             raise TypeError("YouTrack issue field is invalid")
         name = field.get("name")
         if name not in ("State", "Type"):
             continue
-        value = field.get("value")
-        if name in classification or not isinstance(value, dict) or not isinstance(value.get("name"), str):
+        if name in classification or "value" not in field:
             raise RuntimeError("YouTrack issue classification is invalid")
-        classification[name] = value["name"]
+        value = field["value"]
+        if value is not None and (not isinstance(value, dict) or not isinstance(value.get("name"), str)):
+            raise RuntimeError("YouTrack issue classification is invalid")
+        classification[name] = None if value is None else value["name"]
     return classification
 
 
@@ -561,7 +563,7 @@ def _youtrack_evidence(raw: dict[str, Any]) -> tuple[str | None, str, int, datet
 def _youtrack_candidate(raw: dict[str, Any], identity: str) -> tuple[int, datetime, str, str, str] | None:
     """Score an eligible bug and escape its title for literal Markdown display."""
     classification = _youtrack_classification(raw)
-    state = classification.get("State", "")
+    state = classification.get("State") or ""
     eligible_states = {"Open", "In Progress", "Reopened", "Submitted", "Fixed", "Verified"}
     if classification.get("Type") != "Bug" or state not in eligible_states:
         return None
