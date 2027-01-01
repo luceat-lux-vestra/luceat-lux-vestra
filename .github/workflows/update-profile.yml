@@ -27,6 +27,7 @@ on:
       - "tests/test_publish_profile_refresh.py"
       - "tests/test_update_profile_refresh.py"
       - "tests/test_open_source_contributions.py"
+      - "tests/test_profile_transport_security.py"
   push:
     branches: [main]
     paths:
@@ -40,6 +41,7 @@ on:
       - "tests/test_publish_profile_refresh.py"
       - "tests/test_update_profile_refresh.py"
       - "tests/test_open_source_contributions.py"
+      - "tests/test_profile_transport_security.py"
 
 permissions:
   contents: read

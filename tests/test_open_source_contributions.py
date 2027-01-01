@@ -96,9 +96,11 @@ class CollaborationSearchTest(unittest.TestCase):
     def test_wrong_typed_collaboration_result_is_not_verified(self):
         pr = issue("external/project", 9, pr=True)
         api, calls = mock_api(commented_issues=[pr])
-        with patch.object(subject, "github_json", side_effect=api):
-            with self.assertRaises(RuntimeError):
-                subject.external_contributions()
+        with (
+            patch.object(subject, "github_json", side_effect=api),
+            self.assertRaises(RuntimeError),
+        ):
+            subject.external_contributions()
         self.assertFalse(any(path.endswith("/comments") for path, _ in calls))
 
     def test_search_total_rejects_wrong_kind_duplicate_and_incomplete_receipts(self):
@@ -115,10 +117,12 @@ class CollaborationSearchTest(unittest.TestCase):
             {"total_count": 1, "incomplete_results": False,
              "items": [{**issue_row, "html_url": pr_row["html_url"]}]},
         ):
-            with self.subTest(response=response):
-                with patch.object(subject, "github_json", return_value=response):
-                    with self.assertRaises(RuntimeError):
-                        subject.search_total(f"author:{USER} is:issue is:public")
+            with (
+                self.subTest(response=response),
+                patch.object(subject, "github_json", return_value=response),
+                self.assertRaises(RuntimeError),
+            ):
+                subject.search_total(f"author:{USER} is:issue is:public")
         with patch.object(subject, "github_json", return_value={
             "total_count": 1, "incomplete_results": False, "items": [issue_row]
         }):
@@ -155,18 +159,23 @@ class CollaborationSearchTest(unittest.TestCase):
                 if path == "/search/issues" and params.get("page") == 2:
                     return response
                 return api(path, params)
-            with self.subTest(response=response), patch.object(
-                subject, "github_json", side_effect=partial(unstable, response, api)
+            with (
+                self.subTest(response=response),
+                patch.object(
+                    subject, "github_json", side_effect=partial(unstable, response, api)
+                ),
+                self.assertRaises(RuntimeError),
             ):
-                with self.assertRaises(RuntimeError):
-                    subject.notable_external_contributions()
+                subject.notable_external_contributions()
 
     def test_search_rejects_wrong_author(self):
         raw = {**issue("external/project", 7), "user": {"login": "different-user"}}
         api, _ = mock_api(authored_issues=[raw])
-        with patch.object(subject, "github_json", side_effect=api):
-            with self.assertRaises(RuntimeError):
-                subject.external_contributions()
+        with (
+            patch.object(subject, "github_json", side_effect=api),
+            self.assertRaises(RuntimeError),
+        ):
+            subject.external_contributions()
 
     def test_authored_thread_update_by_other_user_not_recent_owner_activity(self):
         old = issue("external/project", 9, updated="2026-12-20T00:00:00Z")
@@ -198,9 +207,11 @@ class CollaborationSearchTest(unittest.TestCase):
         bad = issue("external/project", 9)
         bad.pop("created_at")
         api, _ = mock_api(authored_issues=[bad])
-        with patch.object(subject, "github_json", side_effect=api):
-            with self.assertRaises(RuntimeError):
-                subject.external_contributions()
+        with (
+            patch.object(subject, "github_json", side_effect=api),
+            self.assertRaises(RuntimeError),
+        ):
+            subject.external_contributions()
 
     def test_old_authored_candidate_outside_collaboration_sample_is_verified(self):
         old = issue("external/project", 99, updated="2026-12-20T00:00:00Z")
@@ -259,9 +270,11 @@ class CollaborationSearchTest(unittest.TestCase):
             if path.endswith("/12/comments"):
                 raise OSError("GitHub unavailable")
             return api(path, params)
-        with patch.object(subject, "github_json", side_effect=broken):
-            with self.assertRaises(OSError):
-                subject.external_contributions()
+        with (
+            patch.object(subject, "github_json", side_effect=broken),
+            self.assertRaises(OSError),
+        ):
+            subject.external_contributions()
 
     def test_verified_recent_or_notable_authored_thread_needs_no_fallback(self):
         old = issue("external/project", 13, updated="2026-11-20T00:00:00Z")
@@ -308,7 +321,7 @@ class CollaborationSearchTest(unittest.TestCase):
     def test_earlier_verified_owner_activity_still_checks_possible_newer_activity(self):
         item = issue("external/project", 24, updated="2026-12-20T00:00:00Z")
         item["created_at"] = "2026-06-01T00:00:00Z"
-        api, calls = mock_api(authored_issues=[item], commented_issues=[item], details={
+        api, _ = mock_api(authored_issues=[item], commented_issues=[item], details={
             ("external/project", 24, "issues", "comments"): [comment("2026-08-01T00:00:00Z")]
         })
         comment_reads = 0
@@ -328,9 +341,11 @@ class CollaborationSearchTest(unittest.TestCase):
         item = issue("external/project", 25, updated="2026-07-01T00:00:00Z")
         item["created_at"] = "2026-12-20T00:00:00Z"
         api, _ = mock_api(authored_issues=[item])
-        with patch.object(subject, "github_json", side_effect=api):
-            with self.assertRaises(RuntimeError):
-                subject.external_contributions()
+        with (
+            patch.object(subject, "github_json", side_effect=api),
+            self.assertRaises(RuntimeError),
+        ):
+            subject.external_contributions()
 
     def test_existing_pr_has_verified_comment_and_review_without_duplicate(self):
         repo = "zed-industries/extensions"
@@ -558,9 +573,11 @@ class CollaborationSearchTest(unittest.TestCase):
                 raise OSError("GitHub unavailable")
             return api(path, params)
 
-        with patch.object(subject, "github_json", side_effect=broken):
-            with self.assertRaises(OSError):
-                subject.notable_external_contributions()
+        with (
+            patch.object(subject, "github_json", side_effect=broken),
+            self.assertRaises(OSError),
+        ):
+            subject.notable_external_contributions()
 
     def test_notable_reports_are_removed_from_recent_slots(self):
         pinned = issue("JetBrains/jcef", 47, updated="2026-11-19T00:00:00Z")
@@ -650,22 +667,28 @@ class CollaborationSearchTest(unittest.TestCase):
 
     def test_authored_issue_and_pr_failures_are_fatal(self):
         api, _ = mock_api(fail_query=f"author:{USER}")
-        with patch.object(subject, "github_json", side_effect=api):
-            with self.assertRaises(OSError):
-                subject.external_contributions()
+        with (
+            patch.object(subject, "github_json", side_effect=api),
+            self.assertRaises(OSError),
+        ):
+            subject.external_contributions()
 
     def test_collaboration_search_failure_is_fatal_to_preserve_last_good(self):
         api, _ = mock_api(authored_issues=[issue("JetBrains/jcef", 47)],
                           fail_query=f"commenter:{USER}")
-        with patch.object(subject, "github_json", side_effect=api):
-            with self.assertRaises(OSError):
-                subject.external_contributions()
+        with (
+            patch.object(subject, "github_json", side_effect=api),
+            self.assertRaises(OSError),
+        ):
+            subject.external_contributions()
 
     def test_incomplete_collaboration_search_is_fatal(self):
         api, _ = mock_api(incomplete_query=f"reviewed-by:{USER}")
-        with patch.object(subject, "github_json", side_effect=api):
-            with self.assertRaisesRegex(RuntimeError, "incomplete"):
-                subject.external_contributions()
+        with (
+            patch.object(subject, "github_json", side_effect=api),
+            self.assertRaisesRegex(RuntimeError, "incomplete"),
+        ):
+            subject.external_contributions()
 
     def test_review_pending_or_wrong_user_cannot_be_claimed(self):
         repo = "other/reviews"
@@ -703,9 +726,11 @@ class CollaborationSearchTest(unittest.TestCase):
                 for _ in range(300)
             ],
         })
-        with patch.object(subject, "github_json", side_effect=api):
-            with self.assertRaisesRegex(RuntimeError, "could not verify collaboration"):
-                subject.external_contributions()
+        with (
+            patch.object(subject, "github_json", side_effect=api),
+            self.assertRaisesRegex(RuntimeError, "could not verify collaboration"),
+        ):
+            subject.external_contributions()
 
     def test_only_scan_eight_search_candidates_per_source(self):
         items = [issue("other/repo", n) for n in range(1, 12)]
@@ -751,9 +776,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
     def setUp(self):
         for name, value in (
             ("TOKEN", "inert-authenticated-transport"),
-            ("_public_issue_queries", set()),
-            ("_public_issue_requests", 0),
-            ("_public_issue_failed", False),
+            ("_public_issue_state", subject._PublicIssueSearchState()),
         ):
             guard = patch.object(subject, name, value, create=True)
             guard.start()
@@ -771,7 +794,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
         public.assert_called_once_with("/search/issues", {
             **self.params, "q": self.params["q"].replace("is:issue", "type:issue")
         })
-        self.assertEqual(subject._public_issue_requests, 1)
+        self.assertEqual(subject._public_issue_state.requests, 1)
 
     def test_mixed_native_page_is_discarded_not_combined_with_public(self):
         params = {**self.params, "per_page": 2}
@@ -812,8 +835,8 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
         for response in (receipt(row(2), incomplete=True), receipt(row(2), total=0)):
             with (
                 self.subTest(response=response),
-                patch.object(subject, "_public_issue_failed", False),
-                patch.object(subject, "_public_issue_queries", set()),
+                patch.object(subject._public_issue_state, "failed", False),
+                patch.object(subject._public_issue_state, "queries", set()),
                 patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
                 patch.object(subject, "public_github_json", return_value=response) as public,
             ):
@@ -960,9 +983,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
             with (
                 self.subTest(label=label),
                 TemporaryDirectory() as directory,
-                patch.object(subject, "_public_issue_queries", set()),
-                patch.object(subject, "_public_issue_requests", 0),
-                patch.object(subject, "_public_issue_failed", False),
+                patch.object(subject, "_public_issue_state", subject._PublicIssueSearchState()),
                 patch.object(subject, "github_json", side_effect=native),
                 patch.object(subject, "public_github_json", side_effect=[*pages, receipt()]) as public,
                 patch.object(subject, "latest_writing", return_value=["- new writing"]),
@@ -975,13 +996,13 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
                 # Once notable qualification failed, recent contribution diagnosis
                 # must not spend another anonymous request or publish partial data.
                 self.assertEqual(public.call_count, len(pages))
-                self.assertTrue(subject._public_issue_failed)
+                self.assertTrue(subject._public_issue_state.failed)
                 self.assertEqual(target.read_text(encoding="utf-8"), readme)
                 assets.assert_not_called()
 
     def test_hard_per_process_anonymous_budget_refuses_excess(self):
         with (
-            patch.object(subject, "_public_issue_requests", 5, create=True),
+            patch.object(subject._public_issue_state, "requests", 5),
             patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
             patch.object(subject, "public_github_json", return_value=receipt(row(2))) as public,
         ):

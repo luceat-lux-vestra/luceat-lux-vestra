@@ -1,8 +1,9 @@
+import hashlib
 import io
 import tempfile
 import unittest
 from contextlib import redirect_stderr
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -39,6 +40,25 @@ class ProfileRefreshTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.readme_path = Path(directory.name) / "README.md"
         self.readme_path.write_text(README, encoding="utf-8")
+
+    def test_heatmap_refactor_preserves_svg_bytes(self):
+        """Pin the reviewed R8 rendering for both palettes and intensity boundaries."""
+        counts = (0, 1, 2, 3, 4, 5, 8, 9, 16)
+        days = [
+            {"date": (date(2026, 12, 25) + timedelta(days=index)).isoformat(),
+             "contributionCount": count}
+            for index, count in enumerate(counts)
+        ]
+        expected = {
+            False: "782d73f6053287c116fccf5ae185f23013dc400cfc42fb0d0ec3a7cd93e3411a",
+            True: "d47a268fcd13f92409ddcc51074c07203c512c0c3b42835f3eae637ea281ca61",
+        }
+        for dark, digest in expected.items():
+            with self.subTest(dark=dark):
+                svg = update_profile.heatmap_svg(
+                    sum(counts), days, days[0]["date"], days[-1]["date"], dark=dark
+                )
+                self.assertEqual(hashlib.sha256(svg.encode("utf-8")).hexdigest(), digest)
 
     def test_success_updates_sections_without_obsolete_activity_markers(self):
         self.assertNotIn("activity", update_profile.SECTIONS)
