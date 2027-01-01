@@ -19,9 +19,11 @@ from typing import Any, NoReturn
 from xml.parsers import expat
 
 if __package__:
-    from .github_metrics_snapshot import MetricsSnapshot, count
+    from .github_metrics_snapshot import MetricsSnapshot
+    from .github_metrics_snapshot import count as metric_count
 else:
-    from github_metrics_snapshot import MetricsSnapshot, count
+    from github_metrics_snapshot import MetricsSnapshot
+    from github_metrics_snapshot import count as metric_count
 
 USER = os.environ.get("GITHUB_USER", "luceat-lux-vestra")
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
@@ -1209,7 +1211,7 @@ def _public_repo_metric(row: Any) -> tuple[int, str, bool, int]:
         raise RuntimeError("Unverified public repository ID")
     if row.get("private") is not False or type(row.get("fork")) is not bool:
         raise RuntimeError("Unverified public repository visibility")
-    return identity, _public_repo_name(row), row["fork"], count(row.get("stargazers_count"))
+    return identity, _public_repo_name(row), row["fork"], metric_count(row.get("stargazers_count"))
 
 
 def _register_repo_identity(identity: int, name: str, seen_ids: set[int], seen_names: set[str]) -> None:
@@ -1223,7 +1225,8 @@ def _register_repo_identity(identity: int, name: str, seen_ids: set[int], seen_n
 def owned_public_repo_stats() -> tuple[int, int]:
     """Count unique owned non-fork public repositories, including archived ones."""
     repo_count = stars = 0
-    seen_ids, seen_names = set(), set()
+    seen_ids: set[int] = set()
+    seen_names: set[str] = set()
     profile_name = f"{USER.lower()}/{USER.lower()}"
     for page in range(1, 31):
         rows = github_json(f"/users/{USER}/repos", {"type": "owner", "sort": "full_name", "per_page": 100, "page": page})
@@ -1279,7 +1282,7 @@ def _same_managed_origin(row: dict[str, Any], ref: str, repository: str) -> bool
     return origin_name.lower() == repository.lower()
 
 
-def _managed_refresh_dates(row: dict[str, Any], ref: str, authored: bool) -> tuple[str, ...]:
+def _managed_refresh_dates(row: dict[str, Any], ref: str, authored: bool) -> set[str]:
     """Prove the reserved automation identity and creation/merge lifecycle dates."""
     body = row.get("body")
     if (not re.fullmatch(r"automation/profile-refresh-[1-9][0-9]*-[1-9][0-9]*", ref)
@@ -1288,12 +1291,13 @@ def _managed_refresh_dates(row: dict[str, Any], ref: str, authored: bool) -> tup
             or "merged_at" not in row):
         raise RuntimeError("Unverified historical managed refresh identity")
     created = _refresh_date(row.get("created_at"))
-    if row["merged_at"] is None:
-        return (created,)
-    merged = _refresh_date(row["merged_at"])
-    if row["merged_at"] < row["created_at"]:
-        raise RuntimeError("Managed refresh merged before creation")
-    return created, merged
+    dates = {created}
+    if row["merged_at"] is not None:
+        merged = _refresh_date(row["merged_at"])
+        if row["merged_at"] < row["created_at"]:
+            raise RuntimeError("Managed refresh merged before creation")
+        dates.add(merged)
+    return dates
 
 
 def managed_refresh_evidence() -> tuple[int, tuple[str, ...], int]:
@@ -1306,7 +1310,8 @@ def managed_refresh_evidence() -> tuple[int, tuple[str, ...], int]:
     repository = f"{USER}/{USER}"
     if not re.fullmatch(r"[A-Za-z0-9-]{1,39}", USER):
         raise RuntimeError("Invalid profile repository identity")
-    seen, dates = set(), set()
+    seen: set[int] = set()
+    dates: set[str] = set()
     managed = manual = 0
     for page in range(1, 31):
         rows = github_json(f"/repos/{repository}/pulls", {"state": "all", "per_page": 100, "page": page})
@@ -1347,7 +1352,7 @@ def outside_profile_pr_total() -> int:
     total, rows = _search_page("pr", {"q": query, "per_page": 10}, authored=True)
     if any(_search_identity(row)[0].lower() == repository.lower() for row in rows):
         raise RuntimeError("Independent public PR search included the refresh repository")
-    return count(total)
+    return metric_count(total)
 
 
 def contribution_calendar() -> tuple[int, list[dict[str, Any]], str, str]:
@@ -1379,7 +1384,7 @@ def contribution_calendar() -> tuple[int, list[dict[str, Any]], str, str]:
     days: list[dict[str, Any]] = []
     for week in calendar["weeks"]:
         days.extend(week["contributionDays"])
-    return count(calendar["totalContributions"]), days, start.date().isoformat(), now.date().isoformat()
+    return metric_count(calendar["totalContributions"]), days, start.date().isoformat(), now.date().isoformat()
 
 
 def xml_escape(value: str) -> str:
