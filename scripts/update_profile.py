@@ -31,7 +31,8 @@ YOUTRACK_REPORTER = os.environ.get("YOUTRACK_REPORTER", "")
 YOUTRACK_ORIGIN = "https://youtrack.jetbrains.com"
 YOUTRACK_PAGE_SIZE = 42
 YOUTRACK_PAGE_LIMIT = 10
-YOUTRACK_TYPE_KEY = "$type"
+YOUTRACK_TYPE_FIELD = "$type"
+YOUTRACK_PUBLIC_VISIBILITY = "UnlimitedVisibility"
 USER_AGENT = "luceat-lux-vestra-profile-updater/2.0"
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 MAX_RSS_BYTES = 8 * 1024 * 1024
@@ -692,7 +693,7 @@ def _youtrack_identity(raw: dict[str, Any], seen: set[str]) -> str:
         raise RuntimeError(message)
     if not isinstance(reporter, dict) or reporter.get("login") != YOUTRACK_REPORTER:
         raise RuntimeError(message)
-    if raw.get(YOUTRACK_TYPE_KEY) != "Issue" or identity in seen:
+    if raw.get(YOUTRACK_TYPE_FIELD) != "Issue" or identity in seen:
         raise RuntimeError(message)
     seen.add(identity)
     return identity
@@ -759,7 +760,7 @@ def _youtrack_candidate(raw: dict[str, Any], identity: str) -> tuple[int, dateti
 def _youtrack_page(page: int) -> list[dict[str, Any]]:
     """Fetch a bounded page anonymously from the fixed JetBrains issue endpoint."""
     fields = (
-        f"idReadable,summary,description,reporter(login),created,visibility({YOUTRACK_TYPE_KEY}),"
+        f"idReadable,summary,description,reporter(login),created,visibility({YOUTRACK_TYPE_FIELD}),"
         "customFields(name,value(name)),commentsCount"
     )
     params = {
@@ -782,9 +783,9 @@ def _youtrack_public_row(raw: Any) -> dict[str, Any] | None:
     visibility = raw.get("visibility")
     if not isinstance(visibility, dict):
         raise TypeError("YouTrack issue visibility is invalid")
-    if visibility.get(YOUTRACK_TYPE_KEY) == "LimitedVisibility":
+    if visibility.get(YOUTRACK_TYPE_FIELD) == "LimitedVisibility":
         return None
-    if visibility != {YOUTRACK_TYPE_KEY: "UnlimitedVisibility"}:
+    if visibility != {YOUTRACK_TYPE_FIELD: YOUTRACK_PUBLIC_VISIBILITY}:
         raise RuntimeError("YouTrack issue visibility is invalid")
     return raw
 
