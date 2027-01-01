@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import email.utils
 import html
 import json
@@ -12,7 +13,6 @@ import sys
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
-from dataclasses import dataclass, field as dataclass_field
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, NoReturn
@@ -81,10 +81,11 @@ def request_bytes(
     method: str = "GET",
     data: bytes | None = None,
     authenticated: bool = True,
+    user_agent: str = USER_AGENT,
 ) -> bytes:
     """Fetch bounded HTTPS data without sending GitHub credentials off-origin."""
     origin = _https_origin(url)
-    headers = {"User-Agent": USER_AGENT, "Accept": accept}
+    headers = {"User-Agent": user_agent, "Accept": accept}
     if authenticated and TOKEN and origin == _https_origin(GITHUB_API):
         headers["Authorization"] = f"Bearer {TOKEN}"
         headers["X-GitHub-Api-Version"] = "2022-11-28"
@@ -186,7 +187,7 @@ def article_locale_slugs() -> dict[str, str]:
         {"ref": BLOG_SOURCE_REF},
     )
     if not isinstance(entries, list):
-        raise RuntimeError("blog source posts listing is not a directory")
+        raise TypeError("blog source posts listing is not a directory")
 
     locale_by_slug: dict[str, str] = {}
     for entry in entries:
@@ -216,7 +217,7 @@ def _reject_xml_declaration(*_args: object) -> NoReturn:
     raise RuntimeError("RSS XML must not contain DTDs or entity declarations")
 
 
-@dataclass
+@dataclasses.dataclass
 class _RSSFrame:
     """Track one open tag and, for direct item fields, its initial text."""
 
@@ -325,11 +326,11 @@ COLLABORATION_PAGE_LIMIT = 3
 PUBLIC_ISSUE_SEARCH_LIMIT = 6
 
 
-@dataclass
+@dataclasses.dataclass
 class _PublicIssueSearchState:
     """Per-process budget and qualified anonymous query populations."""
 
-    queries: set[tuple[tuple[str, str | int], ...]] = dataclass_field(default_factory=set)
+    queries: set[tuple[tuple[str, str | int], ...]] = dataclasses.field(default_factory=set)
     requests: int = 0
     failed: bool = False
 
@@ -507,7 +508,7 @@ def _external_thread(item: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-@dataclass
+@dataclasses.dataclass
 class _VerifiedActivity:
     """A nonempty receipt containing the owner's latest timestamp and activity types."""
 
@@ -877,7 +878,7 @@ def _verified_issue_fix(raw: dict[str, Any], item: dict[str, Any]) -> dict[str, 
             {"per_page": 100, "page": page},
         )
         if not isinstance(events, list):
-            raise RuntimeError("GitHub issue timeline was incomplete")
+            raise TypeError("GitHub issue timeline was incomplete")
         for event in events:
             fix = _verified_fix_event(event, repo, closed, closing)
             if fix is not None:

@@ -1,5 +1,6 @@
-import re
+"""Exercise typed GitHub search, evidence ranking, collaboration verification and anonymous fallback."""
 import json
+import re
 import unittest
 import urllib.error
 import urllib.parse
@@ -15,6 +16,7 @@ USER = subject.USER
 
 
 def issue(repo, number, *, pr=False, updated="2026-10-20T00:00:00Z"):
+    """Build a canonical synthetic issue or PR search row."""
     result = {
         "repository_url": f"https://api.github.com/repos/{repo}",
         "number": number,
@@ -30,19 +32,23 @@ def issue(repo, number, *, pr=False, updated="2026-10-20T00:00:00Z"):
 
 
 def comment(date, *, user=USER):
+    """Build a timestamped comment fixture for the specified account."""
     return {"user": {"login": user}, "created_at": date}
 
 
 def review(date, *, user=USER, state="APPROVED"):
+    """Build a review-state fixture with an explicit owner and timestamp."""
     return {"user": {"login": user}, "submitted_at": date, "state": state}
 
 
 def mock_api(*, authored_issues=(), authored_prs=(), commented_issues=(), commented_prs=(),
              reviewed_prs=(), details=None, fail_query=None, incomplete_query=None):
+    """Route synthetic search and detail requests and record calls for assertions."""
     details = details or {}
     recorded = []
 
     def github(path, params=None):
+        """Dispatch a mocked API call and capture its route for evidence."""
         recorded.append((path, params))
         if path == "/search/issues":
             query = params["q"]
@@ -75,7 +81,9 @@ def mock_api(*, authored_issues=(), authored_prs=(), commented_issues=(), commen
 
 
 class CollaborationSearchTest(unittest.TestCase):
+    """Verify identity, author activity, completeness and ranking contracts."""
     def setUp(self):
+        """Reset process-local search state and prepare deterministic fixtures."""
         auth = patch.object(subject, "TOKEN", "")
         auth.start()
         self.addCleanup(auth.stop)
@@ -85,6 +93,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.addCleanup(clock.stop)
 
     def test_wrong_typed_issue_result_cannot_overwrite_authored_pr(self):
+        """A canonical PR cannot be overwritten by an issue search result with contradictory type."""
         pr = issue("external/project", 5, pr=True)
         api, _ = mock_api(authored_prs=[pr], authored_issues=[pr])
         with patch.object(subject, "github_json", side_effect=api):
@@ -94,6 +103,7 @@ class CollaborationSearchTest(unittest.TestCase):
                 subject.notable_external_contributions()
 
     def test_wrong_typed_collaboration_result_is_not_verified(self):
+        """Wrongly typed collaboration search rows must not reach detail verification."""
         pr = issue("external/project", 9, pr=True)
         api, calls = mock_api(commented_issues=[pr])
         with (
@@ -104,6 +114,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertFalse(any(path.endswith("/comments") for path, _ in calls))
 
     def test_search_total_rejects_wrong_kind_duplicate_and_incomplete_receipts(self):
+        """Totals are qualified only by consistent item kinds, identities and complete receipts."""
         issue_row = issue("external/project", 5)
         pr_row = issue("external/project", 6, pr=True)
         for response in (
@@ -129,6 +140,7 @@ class CollaborationSearchTest(unittest.TestCase):
             self.assertEqual(subject.search_total(f"author:{USER} is:issue is:public"), 1)
 
     def test_verified_old_collaboration_is_not_recent(self):
+        """An old verified owner action must not be shown as recent."""
         pr = issue("external/project", 7, pr=True)
         api, _ = mock_api(commented_prs=[pr], details={
             ("external/project", 7, "issues", "comments"): [comment("2017-07-17T00:00:00Z")]
@@ -139,6 +151,7 @@ class CollaborationSearchTest(unittest.TestCase):
             ])
 
     def test_contradictory_type_for_same_identity_across_searches_is_rejected(self):
+        """Conflicting types for the same canonical thread fail the combined refresh."""
         pr = issue("external/project", 9, pr=True)
         ticket = issue("external/project", 9)
         api, _ = mock_api(authored_prs=[pr], authored_issues=[ticket])
@@ -149,6 +162,7 @@ class CollaborationSearchTest(unittest.TestCase):
                 subject.notable_external_contributions()
 
     def test_notable_pagination_rejects_duplicate_or_changed_population(self):
+        """Notable ranking rejects repeated identities and changing paginated populations."""
         items = [issue("external/project", n) for n in range(1, 102)]
         for response in (
             {"total_count": 101, "incomplete_results": False, "items": [items[0]]},
@@ -156,6 +170,7 @@ class CollaborationSearchTest(unittest.TestCase):
         ):
             api, _ = mock_api(authored_issues=items)
             def unstable(response, api, path, params=None):
+                """Simulate changes to result pagination or total metadata."""
                 if path == "/search/issues" and params.get("page") == 2:
                     return response
                 return api(path, params)
@@ -169,6 +184,7 @@ class CollaborationSearchTest(unittest.TestCase):
                 subject.notable_external_contributions()
 
     def test_search_rejects_wrong_author(self):
+        """An authored result must match the configured account."""
         raw = {**issue("external/project", 7), "user": {"login": "different-user"}}
         api, _ = mock_api(authored_issues=[raw])
         with (
@@ -178,6 +194,7 @@ class CollaborationSearchTest(unittest.TestCase):
             subject.external_contributions()
 
     def test_authored_thread_update_by_other_user_not_recent_owner_activity(self):
+        """Another user's thread update is not evidence of a new owner contribution."""
         old = issue("external/project", 9, updated="2026-12-20T00:00:00Z")
         old["created_at"] = "2024-06-01T00:00:00Z"
         api, _ = mock_api(authored_issues=[old], commented_issues=[old], details={
@@ -190,6 +207,7 @@ class CollaborationSearchTest(unittest.TestCase):
             self.assertEqual(subject.external_contributions(), [subject.EMPTY_RECENT])
 
     def test_old_authored_thread_uses_latest_verified_owner_comment(self):
+        """The latest verified owner comment can refresh an older authored thread."""
         old = issue("external/project", 9, updated="2026-12-20T00:00:00Z")
         old["created_at"] = "2024-06-01T00:00:00Z"
         api, _ = mock_api(authored_issues=[old], commented_issues=[old], details={
@@ -204,6 +222,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertNotIn("2026-12-20", lines[0])
 
     def test_authored_baseline_missing_creation_is_unverified(self):
+        """Missing creation time prevents qualification of an authored baseline."""
         bad = issue("external/project", 9)
         bad.pop("created_at")
         api, _ = mock_api(authored_issues=[bad])
@@ -214,6 +233,7 @@ class CollaborationSearchTest(unittest.TestCase):
             subject.external_contributions()
 
     def test_old_authored_candidate_outside_collaboration_sample_is_verified(self):
+        """An old authored candidate outside the sampled collaboration page still gets detail verification."""
         old = issue("external/project", 99, updated="2026-12-20T00:00:00Z")
         old["created_at"] = "2024-06-01T00:00:00Z"
         crowd = [issue("other/project", n, updated="2026-12-31T00:00:00Z") for n in range(1, 9)]
@@ -232,6 +252,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertTrue(any(path == "/repos/external/project/issues/99/comments" for path, _ in calls))
 
     def test_old_authored_pr_outside_search_can_be_verified_by_review(self):
+        """An old authored PR may qualify through a verified owner review outside keyword search."""
         old = issue("external/project", 9, pr=True, updated="2026-12-20T00:00:00Z")
         old["created_at"] = "2024-06-01T00:00:00Z"
         api, _ = mock_api(authored_prs=[old], details={
@@ -243,6 +264,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertIn("— 2026-10-30", lines[0])
 
     def test_old_authored_thread_with_only_non_owner_updates_is_not_credited(self):
+        """Other users' updates alone do not refresh an old authored contribution."""
         old = issue("external/project", 10, updated="2026-12-20T00:00:00Z")
         old["created_at"] = "2024-06-01T00:00:00Z"
         api, calls = mock_api(authored_issues=[old], details={
@@ -255,6 +277,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertTrue(any(path == "/repos/external/project/issues/10/comments" for path, _ in calls))
 
     def test_old_authored_thread_without_recent_update_does_not_scan_details(self):
+        """An old thread with no recent update does not trigger unnecessary detail scans."""
         old = issue("external/project", 11, updated="2025-12-31T00:00:00Z")
         old["created_at"] = "2024-06-01T00:00:00Z"
         api, calls = mock_api(authored_issues=[old])
@@ -263,10 +286,12 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertFalse(any(path.endswith("/comments") for path, _ in calls))
 
     def test_authored_fallback_detail_failure_is_fatal(self):
+        """A failed authored-detail lookup aborts instead of claiming partial verification."""
         old = issue("external/project", 12, updated="2026-12-20T00:00:00Z")
         old["created_at"] = "2024-06-01T00:00:00Z"
         api, _ = mock_api(authored_issues=[old])
         def broken(path, params=None):
+            """Fail the specified detail lookup to exercise snapshot preservation."""
             if path.endswith("/12/comments"):
                 raise OSError("GitHub unavailable")
             return api(path, params)
@@ -277,6 +302,7 @@ class CollaborationSearchTest(unittest.TestCase):
             subject.external_contributions()
 
     def test_verified_recent_or_notable_authored_thread_needs_no_fallback(self):
+        """A fully verified recent or excluded notable item does not need unnecessary lookups."""
         old = issue("external/project", 13, updated="2026-11-20T00:00:00Z")
         old["created_at"] = "2024-06-01T00:00:00Z"
         api, calls = mock_api(authored_issues=[old], commented_issues=[old], details={
@@ -292,6 +318,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertFalse(any(path.endswith("/13/comments") for path, _ in calls))
 
     def test_recent_authored_thread_with_newer_owner_activity_outside_sample(self):
+        """A newer owner action on an already sampled author is discovered beyond collaboration search."""
         item = issue("external/project", 22, updated="2026-12-20T00:00:00Z")
         item["created_at"] = "2026-07-01T00:00:00Z"
         api, calls = mock_api(authored_issues=[item], details={
@@ -306,6 +333,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertTrue(any(path == "/repos/external/project/issues/22/comments" for path, _ in calls))
 
     def test_recent_authored_thread_without_owner_activity_retains_creation_date(self):
+        """Without newer owner evidence the original authored creation date remains authoritative."""
         item = issue("external/project", 23, updated="2026-12-20T00:00:00Z")
         item["created_at"] = "2026-07-01T00:00:00Z"
         api, calls = mock_api(authored_issues=[item], details={
@@ -319,6 +347,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertTrue(any(path == "/repos/external/project/issues/23/comments" for path, _ in calls))
 
     def test_earlier_verified_owner_activity_still_checks_possible_newer_activity(self):
+        """Earlier known evidence does not suppress a potentially newer owner activity scan."""
         item = issue("external/project", 24, updated="2026-12-20T00:00:00Z")
         item["created_at"] = "2026-06-01T00:00:00Z"
         api, _ = mock_api(authored_issues=[item], commented_issues=[item], details={
@@ -326,6 +355,7 @@ class CollaborationSearchTest(unittest.TestCase):
         })
         comment_reads = 0
         def response(path, params=None):
+            """Provide a deterministic mocked provider response for the scenario."""
             nonlocal comment_reads
             if path.endswith("/24/comments"):
                 comment_reads += 1
@@ -338,6 +368,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertEqual(comment_reads, 2)
 
     def test_authored_thread_update_cannot_predate_creation(self):
+        """Thread metadata cannot establish an update date preceding creation."""
         item = issue("external/project", 25, updated="2026-07-01T00:00:00Z")
         item["created_at"] = "2026-12-20T00:00:00Z"
         api, _ = mock_api(authored_issues=[item])
@@ -348,6 +379,7 @@ class CollaborationSearchTest(unittest.TestCase):
             subject.external_contributions()
 
     def test_existing_pr_has_verified_comment_and_review_without_duplicate(self):
+        """Comments and reviews on one PR are combined rather than shown twice."""
         repo = "zed-industries/extensions"
         item = issue(repo, 6875, pr=True, updated="2026-10-15T10:24:31Z")
         api, calls = mock_api(
@@ -371,6 +403,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertTrue(any("reviewed-by:" in args["q"] for p, args in calls if p == "/search/issues"))
 
     def test_comment_on_someone_elses_issue_survives_event_history_expiry(self):
+        """An owner comment remains discoverable beyond the transient public event timeline."""
         item = issue("external/project", 51, updated="2026-10-26T00:00:00Z")
         api, _ = mock_api(
             commented_issues=[item],
@@ -386,6 +419,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertIn("— 2026-10-02", lines[0])
 
     def test_review_activity_only_pr_is_included(self):
+        """A PR with only a verified review can appear as a collaboration."""
         item = issue("external/project", 77, pr=True, updated="2026-10-28T00:00:00Z")
         api, _ = mock_api(
             reviewed_prs=[item],
@@ -407,6 +441,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertIn("— 2026-10-11", lines[0])
 
     def test_plain_authored_items_have_simple_leading_type(self):
+        """Plain authored entries begin with the issue or PR type."""
         for kind, expected in (("Issue", "Issue"), ("PR", "PR")):
             with self.subTest(kind=kind):
                 self.assertEqual(
@@ -417,12 +452,14 @@ class CollaborationSearchTest(unittest.TestCase):
                 )
 
     def test_authored_issue_with_comment_has_visible_leading_activity(self):
+        """An authored issue preserves its type and visibly identifies owner comments."""
         label = subject._contribution_activity_label(
             {"kind": "Issue", "notes": {"commented"}}, authored=True
         )
         self.assertEqual(label, "Issue · Commented")
 
     def test_collaboration_only_pr_comment_and_review_labels(self):
+        """Collaboration-only PR comment and review labels identify the actual activity."""
         cases = [
             ({"commented"}, "Commented on PR"),
             ({"reviewed"}, "Reviewed PR"),
@@ -440,6 +477,7 @@ class CollaborationSearchTest(unittest.TestCase):
                 )
 
     def test_authored_issue_activity_is_not_relabelled_as_collaboration_only(self):
+        """An authored issue does not lose its authored classification when commented on."""
         item = issue("JetBrains/jcef", 47)
         api, _ = mock_api(
             authored_issues=[item], commented_issues=[item],
@@ -454,6 +492,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertIn("](https://github.com/JetBrains/jcef/issues/47)", lines[0])
 
     def test_notable_external_contributions_are_automatically_ranked(self):
+        """Evidence-rich upstream contributions are selected automatically by rank."""
         report = issue("JetBrains/jcef", 47, updated="2026-10-22T22:28:04Z")
         report["created_at"] = "2026-10-22T22:28:04Z"
         report["body"] = (
@@ -474,6 +513,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertEqual(excluded, {("jetbrains/jcef", 47)})
 
     def test_verified_outcome_adds_old_low_score_report_without_displacing_evidence(self):
+        """A verified older outcome can use its separate slot without displacing evidence-rich reports."""
         repo = "external/project"
         old = issue(repo, 42)
         old.update(body="Mapper changes are not loaded.", created_at="2022-10-08T00:00:00Z",
@@ -508,6 +548,7 @@ class CollaborationSearchTest(unittest.TestCase):
                             if p == "/search/issues" and args.get("sort") == "created"))
 
     def test_unverified_outcomes_do_not_qualify(self):
+        """An unverified closure is not a qualified outcome."""
         repo = "external/project"
         report = issue(repo, 42)
         report.update(body="Short report", state="closed", state_reason="completed",
@@ -539,6 +580,7 @@ class CollaborationSearchTest(unittest.TestCase):
                 self.assertFalse(any(path.endswith("/timeline") for path, _ in calls))
 
     def test_outcome_lane_selects_latest_verified_closure_and_paginates(self):
+        """Outcome ranking picks the latest verified closure from bounded pagination."""
         repo = "external/project"
         reports = []
         details = {}
@@ -564,11 +606,13 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertFalse(any(path.endswith("/1/timeline") for path, _ in calls))
 
     def test_outcome_timeline_failure_is_fatal(self):
+        """Failure to verify a needed timeline is fatal to the refresh."""
         report = issue("external/project", 42)
         report.update(state="closed", state_reason="completed", closed_at="2026-12-03T00:00:00Z")
         api, _ = mock_api(authored_issues=[report])
 
         def broken(path, params=None):
+            """Fail the specified detail lookup to exercise snapshot preservation."""
             if path.endswith("/timeline"):
                 raise OSError("GitHub unavailable")
             return api(path, params)
@@ -580,6 +624,7 @@ class CollaborationSearchTest(unittest.TestCase):
             subject.notable_external_contributions()
 
     def test_notable_reports_are_removed_from_recent_slots(self):
+        """Notable reports cannot occupy a duplicate recent contribution slot."""
         pinned = issue("JetBrains/jcef", 47, updated="2026-11-19T00:00:00Z")
         recent = issue("some/upstream", 8, updated="2026-11-18T00:00:00Z")
         api, _ = mock_api(authored_issues=[pinned, recent])
@@ -590,6 +635,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertNotIn("JetBrains/jcef#47", lines[0])
 
     def test_no_manual_notable_allowlist(self):
+        """Notable ranking derives from evidence rather than a manually maintained allowlist."""
         report = issue("another/project", 42)
         report["body"] = (
             "Steps to Reproduce, Expected behavior, Actual behavior, Environment. "
@@ -603,6 +649,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertEqual(selected, {("another/project", 42)})
 
     def test_thread_last_updated_by_other_user_is_not_falsely_credited(self):
+        """The thread's overall update time cannot be claimed as an owner action."""
         item = issue("external/maintained", 8, updated="2026-10-27T00:00:00Z")
         api, _ = mock_api(commented_issues=[item], details={
             ("external/maintained", 8, "issues", "comments"): [
@@ -612,6 +659,7 @@ class CollaborationSearchTest(unittest.TestCase):
             self.assertIn("2026-08-05", subject.external_contributions()[0])
 
     def test_search_match_without_own_comment_is_not_displayed(self):
+        """A search match with no verified own comment is excluded."""
         item = issue("external/project", 8)
         api, _ = mock_api(commented_issues=[item], details={
             ("external/project", 8, "issues", "comments"): [
@@ -623,6 +671,7 @@ class CollaborationSearchTest(unittest.TestCase):
             ])
 
     def test_private_repo_noise_and_owned_repos_are_filtered(self):
+        """Private repositories and the owner's own repositories are excluded from external contributions."""
         api, calls = mock_api(
             commented_issues=[
                 issue(f"{USER}/private", 9),
@@ -639,6 +688,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertFalse(any(f"/repos/{USER}/" in p for p, _ in calls))
 
     def test_multiple_authored_threads_in_same_repo_are_preserved(self):
+        """Multiple independent authored threads in one external repository retain their distinct identities."""
         api, _ = mock_api(authored_issues=[
             issue("zed-industries/zed", 61349, updated="2026-10-26T00:00:00Z"),
             issue("zed-industries/zed", 61865, updated="2026-09-11T00:00:00Z"),
@@ -650,6 +700,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertIn("#61865", lines[1])
 
     def test_four_authored_plus_two_collaboration_threads(self):
+        """Preserve four authored slots and up to two distinct collaboration slots."""
         authored = [
             issue("owned-contributions/external", number,
                   updated=f"2026-10-{number:02d}T00:00:00Z") for number in range(21, 26)
@@ -666,6 +717,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertEqual(sum("other/project" in x for x in lines), 2)
 
     def test_authored_issue_and_pr_failures_are_fatal(self):
+        """A failure in either authored search is fatal rather than an empty result."""
         api, _ = mock_api(fail_query=f"author:{USER}")
         with (
             patch.object(subject, "github_json", side_effect=api),
@@ -674,6 +726,7 @@ class CollaborationSearchTest(unittest.TestCase):
             subject.external_contributions()
 
     def test_collaboration_search_failure_is_fatal_to_preserve_last_good(self):
+        """Collaboration search failure preserves the prior verified snapshot."""
         api, _ = mock_api(authored_issues=[issue("JetBrains/jcef", 47)],
                           fail_query=f"commenter:{USER}")
         with (
@@ -683,6 +736,7 @@ class CollaborationSearchTest(unittest.TestCase):
             subject.external_contributions()
 
     def test_incomplete_collaboration_search_is_fatal(self):
+        """An incomplete collaboration search is not a usable population."""
         api, _ = mock_api(incomplete_query=f"reviewed-by:{USER}")
         with (
             patch.object(subject, "github_json", side_effect=api),
@@ -691,6 +745,7 @@ class CollaborationSearchTest(unittest.TestCase):
             subject.external_contributions()
 
     def test_review_pending_or_wrong_user_cannot_be_claimed(self):
+        """Pending reviews and other reviewers cannot be credited to the owner."""
         repo = "other/reviews"
         item = issue(repo, 3, pr=True)
         api, _ = mock_api(reviewed_prs=[item], details={
@@ -705,6 +760,7 @@ class CollaborationSearchTest(unittest.TestCase):
             ])
 
     def test_comment_scan_paginates_and_verifies_correct_user(self):
+        """Comment verification scans enough pages to find the configured account."""
         repo = "other/project"
         item = issue(repo, 7)
         many = [comment("2026-10-01T00:00:00Z", user="other") for _ in range(100)]
@@ -718,6 +774,7 @@ class CollaborationSearchTest(unittest.TestCase):
         self.assertEqual([params["page"] for path, params in calls if path.endswith("/comments")], [1, 2])
 
     def test_truncated_comment_history_aborts_instead_of_claiming_partial(self):
+        """A truncated comment history cannot establish a verified latest action."""
         repo = "other/project"
         item = issue(repo, 7)
         api, _ = mock_api(commented_issues=[item], details={
@@ -733,6 +790,7 @@ class CollaborationSearchTest(unittest.TestCase):
             subject.external_contributions()
 
     def test_only_scan_eight_search_candidates_per_source(self):
+        """Limit candidate detail discovery to eight search results per source."""
         items = [issue("other/repo", n) for n in range(1, 12)]
         details = {
             ("other/repo", n, "issues", "comments"): [comment("2026-10-20T00:00:00Z")]
@@ -752,6 +810,7 @@ class CollaborationSearchTest(unittest.TestCase):
 
 
 def row(number, *, pr=False):
+    """Construct a typed search row for fallback fixtures."""
     repo = "external/project"
     item = {
         "repository_url": f"https://api.github.com/repos/{repo}",
@@ -765,6 +824,7 @@ def row(number, *, pr=False):
 
 
 def receipt(*items, total=None, incomplete=False):
+    """Construct a search response with specified total and completeness."""
     return {
         "total_count": len(items) if total is None else total,
         "incomplete_results": incomplete,
@@ -773,7 +833,9 @@ def receipt(*items, total=None, incomplete=False):
 
 
 class PublicIssueSearchFallbackTest(unittest.TestCase):
+    """Prove the exact boundary and failure latch of anonymous issue search."""
     def setUp(self):
+        """Reset process-local search state and prepare deterministic fixtures."""
         for name, value in (
             ("TOKEN", "inert-authenticated-transport"),
             ("_public_issue_state", subject._PublicIssueSearchState()),
@@ -785,6 +847,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
                        "sort": "created", "order": "desc", "per_page": 1, "page": 1}
 
     def test_native_typed_pr_mismatch_recovers_one_public_typed_page(self):
+        """Pure native issue/PR type mismatch may recover with one public typed page."""
         with (
             patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))) as native,
             patch.object(subject, "public_github_json", return_value=receipt(row(2))) as public,
@@ -797,6 +860,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
         self.assertEqual(subject._public_issue_state.requests, 1)
 
     def test_mixed_native_page_is_discarded_not_combined_with_public(self):
+        """Discard the entire contradictory native page before accepting a public replacement."""
         params = {**self.params, "per_page": 2}
         native_items = [row(1), row(2, pr=True)]
         public_items = [row(3), row(4)]
@@ -807,6 +871,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
             self.assertEqual(subject._search_page("issue", params, authored=True), (2, public_items))
 
     def test_native_type_mismatch_with_other_malformed_or_duplicate_rows_does_not_fallback(self):
+        """Malformed or duplicate rows alongside a mismatch cannot qualify for fallback."""
         params = {**self.params, "per_page": 2}
         pr = row(1, pr=True)
         for other in (pr, {**row(2), "html_url": "https://example.invalid/issue/2"},
@@ -821,6 +886,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
                 public.assert_not_called()
 
     def test_public_fallback_actual_transport_disables_authentication(self):
+        """Anonymous fallback transport explicitly disables authentication."""
         with (
             patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
             patch.object(subject, "request_bytes", return_value=json.dumps(receipt(row(2))).encode()) as request,
@@ -832,6 +898,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
         self.assertEqual(request.call_args.kwargs, {"authenticated": False})
 
     def test_bad_public_count_or_incomplete_receipt_never_qualifies(self):
+        """An invalid count or incomplete anonymous receipt cannot qualify for publication."""
         for response in (receipt(row(2), incomplete=True), receipt(row(2), total=0)):
             with (
                 self.subTest(response=response),
@@ -847,6 +914,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
                 public.assert_called_once()
 
     def test_qualified_native_response_never_uses_public_fallback(self):
+        """Valid native search responses do not consume anonymous quota."""
         with (
             patch.object(subject, "github_json", return_value=receipt(row(2))),
             patch.object(subject, "public_github_json") as public,
@@ -855,6 +923,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
         public.assert_not_called()
 
     def test_fallback_transport_stays_public_across_qualified_pages(self):
+        """After qualification, all pages in a recovered population use the same anonymous transport."""
         with (
             patch.object(subject, "github_json", return_value=receipt(row(1, pr=True), total=2)) as native,
             patch.object(subject, "public_github_json",
@@ -866,6 +935,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
         self.assertEqual(public.call_count, 2)
 
     def test_native_page_two_type_mismatch_does_not_mix_populations(self):
+        """A mismatch on a later native page cannot mix native and anonymous populations."""
         with (
             patch.object(subject, "github_json", side_effect=[
                 receipt(row(2), total=2), receipt(row(3, pr=True), total=2)]),
@@ -877,6 +947,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
         public.assert_not_called()
 
     def test_incomplete_malformed_or_wrong_author_receipts_do_not_fallback(self):
+        """Malformed, incomplete or wrong-author native responses are not retried anonymously."""
         invalid = [
             receipt(row(1, pr=True), incomplete=True),
             receipt(row(1, pr=True), total=0),
@@ -895,6 +966,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
                 public.assert_not_called()
 
     def test_pr_wrong_kind_native_http_error_or_no_auth_do_not_retry(self):
+        """PR mismatch, transport denial and absent authentication do not trigger issue fallback."""
         with (
             patch.object(subject, "github_json", return_value=receipt(row(1))),
             patch.object(subject, "public_github_json") as public,
@@ -921,6 +993,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
             public.assert_not_called()
 
     def test_fallback_is_never_used_for_non_public_or_unapproved_queries(self):
+        """Queries outside approved public issue scope cannot spend anonymous fallback quota."""
         for q in (f"author:{USER} is:issue", f"author:{USER} is:issue is:private",
                   f"author:{USER} is:issue is:public is:private",
                   "author:another is:issue is:public"):
@@ -934,6 +1007,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
                 public.assert_not_called()
 
     def test_invalid_anonymous_response_stops_future_fallback(self):
+        """A malformed anonymous response latches failure for the remainder of the process."""
         with (
             patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
             patch.object(subject, "public_github_json", return_value=receipt(row(1, pr=True))) as public,
@@ -944,6 +1018,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
         public.assert_called_once()
 
     def test_anonymous_rate_failure_stops_future_fallback(self):
+        """An anonymous rate-limit response prevents further fallback attempts."""
         error = urllib.error.HTTPError("https://api.github.com/search/issues", 403, "limited", {}, None)
         with (
             patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
@@ -956,6 +1031,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
         public.assert_called_once()
 
     def test_invalid_recovered_population_stops_later_section_fallback(self):
+        """An invalid recovered population blocks subsequent sections from spending anonymous quota."""
         first_page = [row(number) for number in range(1, 101)]
         readme = "\n".join(
             f"{start}\n- previous {section}\n{end}"
@@ -969,6 +1045,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
         )
         for label, pages in cases:
             def native(path, params, *, label=label):
+                """Return the controlled authenticated response for the fallback scenario."""
                 self.assertEqual(path, "/search/issues")
                 query, sort = params["q"], params.get("sort")
                 if "is:issue" in query:
@@ -1001,6 +1078,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
                 assets.assert_not_called()
 
     def test_hard_per_process_anonymous_budget_refuses_excess(self):
+        """The process-wide anonymous request budget cannot be exceeded."""
         with (
             patch.object(subject._public_issue_state, "requests", 5),
             patch.object(subject, "github_json", return_value=receipt(row(1, pr=True))),
@@ -1034,6 +1112,7 @@ def youtrack_issue(number=1, *, state="Open", kind="Bug", reporter="reporter",
 class YouTrackReportTest(unittest.TestCase):
     """Exercise public-only report selection without any live credential or network."""
     def setUp(self):
+        """Reset process-local search state and prepare deterministic fixtures."""
         self.reporter = patch.object(subject, "YOUTRACK_REPORTER", "reporter")
         self.reporter.start()
         self.addCleanup(self.reporter.stop)

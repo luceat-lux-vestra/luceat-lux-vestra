@@ -1,3 +1,4 @@
+"""Verify atomic profile refresh and preservation of the last valid snapshot."""
 import hashlib
 import io
 import tempfile
@@ -8,7 +9,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts import update_profile
-
 
 README = """# Profile
 
@@ -35,7 +35,9 @@ README = """# Profile
 
 
 class ProfileRefreshTest(unittest.TestCase):
+    """Exercise the profile generator with isolated README and asset paths."""
     def setUp(self):
+        """Reset the fixtures and per-process fallback state before each refresh."""
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.readme_path = Path(directory.name) / "README.md"
@@ -61,6 +63,7 @@ class ProfileRefreshTest(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(svg.encode("utf-8")).hexdigest(), digest)
 
     def test_success_updates_sections_without_obsolete_activity_markers(self):
+        """Successful refresh replaces managed regions without reintroducing obsolete markers."""
         self.assertNotIn("activity", update_profile.SECTIONS)
         with (
             patch.object(update_profile, "README_PATH", self.readme_path),
@@ -82,6 +85,7 @@ class ProfileRefreshTest(unittest.TestCase):
         self.assertLess(actual.index("### Engineering Knowledge"), actual.index("- new writing"))
 
     def test_unexpected_empty_contribution_section_cannot_erase_prior_snapshot(self):
+        """An unexpectedly empty upstream response cannot erase previously verified contributions."""
         cases = (
             (["_No evidence-rich external contributions identified yet._"], ["- new contribution"]),
             (["- new notable"], ["_No recent public contributions to external repositories found._"]),
@@ -117,6 +121,7 @@ class ProfileRefreshTest(unittest.TestCase):
         update_profile._reject_empty_regression(prior, "notable", [update_profile.EMPTY_NOTABLE])
 
     def test_expired_recent_snapshot_can_be_replaced_with_verified_empty(self):
+        """An entirely expired recent snapshot may be replaced with a verified empty result."""
         expired = README.replace("- old contribution", "- verified old contribution — 2025-12-31")
         self.readme_path.write_text(expired, encoding="utf-8")
         with (
@@ -136,6 +141,7 @@ class ProfileRefreshTest(unittest.TestCase):
         self.assertNotIn("verified old contribution", actual)
 
     def test_empty_prior_day_mixed_or_malformed_is_still_unverified(self):
+        """Mixed, missing or malformed dates do not establish that previous entries expired."""
         cutoff = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
         for prior in ("- not expired — 2026-01-01",
                       "- expired — 2025-12-31\n- recent — 2026-01-02",
@@ -146,6 +152,7 @@ class ProfileRefreshTest(unittest.TestCase):
                     update_profile._reject_empty_regression(readme, "contrib", [update_profile.EMPTY_RECENT])
 
     def test_upstream_failure_is_not_green_and_preserves_readme(self):
+        """A failed upstream lookup leaves the previous README unchanged and reports failure."""
         stderr = io.StringIO()
         with (
             patch.object(update_profile, "README_PATH", self.readme_path),
@@ -161,6 +168,7 @@ class ProfileRefreshTest(unittest.TestCase):
         self.assertIn("could not update contrib", stderr.getvalue())
 
     def test_asset_failure_is_not_green_and_preserves_readme(self):
+        """Asset generation failure must not commit the replacement README."""
         stderr = io.StringIO()
         with (
             patch.object(update_profile, "README_PATH", self.readme_path),
@@ -175,6 +183,7 @@ class ProfileRefreshTest(unittest.TestCase):
         self.assertIn("could not refresh GitHub metric assets", stderr.getvalue())
 
     def test_missing_notable_markers_fail_without_partial_publish(self):
+        """A missing notable-region marker aborts the refresh rather than partially publishing."""
         malformed = README.replace("<!-- OSS-NOTABLE:END -->", "")
         self.readme_path.write_text(malformed, encoding="utf-8")
         stderr = io.StringIO()
@@ -192,6 +201,7 @@ class ProfileRefreshTest(unittest.TestCase):
         self.assertIn("README markers missing for notable", stderr.getvalue())
 
     def test_missing_section_markers_fail_instead_of_silently_skipping(self):
+        """Missing managed markers must fail explicitly."""
         malformed = README.replace("<!-- OSS-CONTRIBUTIONS:END -->", "")
         self.readme_path.write_text(malformed, encoding="utf-8")
         stderr = io.StringIO()

@@ -3,15 +3,16 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import urlencode
+from xml.parsers import expat
 
 REPOSITORY = "luceat-lux-vestra/luceat-lux-vestra"
 OWNER = REPOSITORY.split("/", 1)[0]
-PAT_SECRET = "PROFILE_REFRESH_PR_TOKEN"
+PAT_ENVIRONMENT_KEY = "PROFILE_REFRESH_PR_TOKEN"
 PREPARED_DIGEST = "PROFILE_REFRESH_PREPARED_DIGEST"
 BASE_REF = "refs/heads/main"
 BRANCH_PREFIX = "automation/profile-refresh-"
@@ -41,19 +42,26 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def executable_path(name):
+    """Resolve a host-provided executable once per invocation without accepting relative paths."""
+    path = shutil.which(name)
+    require(path is not None and Path(path).is_absolute(), f"Missing absolute executable path: {name}")
+    return path
+
+
 def git(*args):
     """Run a Git command and return its raw stdout bytes for exact comparison."""
-    return subprocess.check_output(["git", *args])
+    return subprocess.check_output([executable_path("git"), *args])
 
 
 def run(*args):
     """Execute a command and propagate any nonzero exit status."""
-    subprocess.run(args, check=True)
+    subprocess.run((executable_path(args[0]), *args[1:]), check=True)
 
 
 def api(path, *args):
     """Read a GitHub REST response through the workflow CLI and decode its JSON."""
-    result = subprocess.check_output(["gh", "api", path, *args])
+    result = subprocess.check_output([executable_path("gh"), "api", path, *args])
     return json.loads(result)
 
 
@@ -105,12 +113,8 @@ def pr_shape(pr):
     return True
 
 
-def changed_pr_paths(pr):
-    """Inventory added, modified and renamed PR paths under a stable open-head fence."""
-    number = pr["number"]
-    # Inspect all changed names, including rename sources, before any write.
-    seen = set()
-    detail = api(f"repos/{REPOSITORY}/pulls/{number}")
+def _initial_pr_inventory(pr, detail):
+    """Bind the initial open-main PR detail to the inventory head and known file count."""
     count = detail.get("changed_files")
     require(type(count) is int and 0 <= count < PAGE_SIZE * MAX_PAGES, "Unknown PR file count")
     sha = (detail.get("head") or {}).get("sha")
@@ -120,6 +124,12 @@ def changed_pr_paths(pr):
         and detail.get("state") == "open" and (detail.get("base") or {}).get("ref") == "main",
         "PR changed during inventory inspection",
     )
+    return sha, count
+
+
+def _inventory_file_paths(number):
+    """Collect distinct changed file paths, including both names for every rename."""
+    seen = set()
     affected = set()
     for row in paginated(f"repos/{REPOSITORY}/pulls/{number}/files"):
         name = row.get("filename")
@@ -132,9 +142,18 @@ def changed_pr_paths(pr):
         if previous is not None:
             require(isinstance(previous, str) and previous, "Invalid rename source")
             affected.add(previous)
+    return affected, len(seen)
+
+
+def changed_pr_paths(pr):
+    """Inventory changed and renamed paths under a stable open-head fence."""
+    number = pr["number"]
+    detail = api(f"repos/{REPOSITORY}/pulls/{number}")
+    sha, count = _initial_pr_inventory(pr, detail)
+    affected, seen_count = _inventory_file_paths(number)
     after = api(f"repos/{REPOSITORY}/pulls/{number}")
     require(
-        len(seen) == count
+        seen_count == count
         and after.get("state") == "open"
         and (after.get("head") or {}).get("sha") == sha
         and after.get("changed_files") == count
@@ -199,16 +218,34 @@ def readme_skeleton(data):
     return data
 
 
+def _reject_svg_declaration(*_args):
+    """Reject DTD and entity declarations before expansion or external retrieval."""
+    raise RuntimeError("Unexpected XML declaration")
+
+
 def validate_generated_svg(path):
-    # The SVG is generated locally from escaped templates, not fetched XML.
-    # Bound and validate the parser input anyway, without permitting DTDs.
     """Bound and validate locally generated UTF-8 SVG data before publication."""
     with Path(path).open("rb") as stream:
         data = stream.read(MAX_SVG_BYTES + 1)
     require(len(data) <= MAX_SVG_BYTES, "Generated SVG exceeds size limit")
     text = data.decode("utf-8")
-    require("<!DOCTYPE" not in text and "<!ENTITY" not in text, "Unexpected XML declaration")
-    require(ET.fromstring(text).tag == "{http://www.w3.org/2000/svg}svg", "Invalid SVG")
+    roots = []
+    parser = expat.ParserCreate(namespace_separator="}")
+    def start(name, _attributes):
+        """Capture the root tag without retaining a full XML tree."""
+        if not roots:
+            roots.append(name)
+
+    parser.StartElementHandler = start
+    parser.StartDoctypeDeclHandler = _reject_svg_declaration
+    parser.EntityDeclHandler = _reject_svg_declaration
+    parser.ExternalEntityRefHandler = _reject_svg_declaration
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    try:
+        parser.Parse(text, True)
+    except expat.ExpatError as exc:
+        raise RuntimeError("Invalid SVG") from exc
+    require(roots == ["http://www.w3.org/2000/svg}svg"], "Invalid SVG")
 
 
 def changed_generated_files():
@@ -308,7 +345,7 @@ def pat_environment(token):
     env = os.environ.copy()
     # Only the fixed GitHub identity/PR commands receive the PAT. Git, the
     # generators, inventory and cleanup keep the ordinary workflow token.
-    for key in ("GITHUB_TOKEN", PAT_SECRET, "GH_DEBUG", "GH_HOST"):
+    for key in ("GITHUB_TOKEN", PAT_ENVIRONMENT_KEY, "GH_DEBUG", "GH_HOST"):
         env.pop(key, None)
     env["GH_TOKEN"] = token
     return env
@@ -318,7 +355,7 @@ def verify_pat_owner(token):
     """Verify that the publication token belongs to the configured profile owner."""
     try:
         login = subprocess.check_output(
-            ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
+            [executable_path("gh"), "api", "--hostname", "github.com", "user", "--jq", ".login"],
             env=pat_environment(token), stderr=subprocess.PIPE,
         ).decode("utf-8").strip()
     except (subprocess.CalledProcessError, UnicodeDecodeError, OSError):
@@ -331,7 +368,7 @@ def create_profile_pr(branch, token):
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     try:
         output = subprocess.check_output(
-            ["gh", "api", "--hostname", "github.com", "--include", f"repos/{REPOSITORY}/pulls", "--method", "POST",
+            [executable_path("gh"), "api", "--hostname", "github.com", "--include", f"repos/{REPOSITORY}/pulls", "--method", "POST",
              "-f", f"title={TITLE}", "-f", f"head={branch}", "-f", "base=main",
              "-f", f"body={MARKER}\nGenerated README sections and profile SVGs only. Ordinary review and merge required."],
             env=pat_environment(token), stderr=subprocess.PIPE,
@@ -343,7 +380,7 @@ def create_profile_pr(branch, token):
         if status in (403, 422):
             try:
                 receipt = strict_json(body)
-            except (ValueError, UnicodeDecodeError):
+            except ValueError:
                 receipt = None
             if isinstance(receipt, dict) and isinstance(receipt.get("message"), str) and receipt["message"].strip():
                 raise PrCreationRejected(f"PR creation rejected (HTTP {status})") from None
@@ -384,8 +421,8 @@ def generated_digest(base, paths, ref=None):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def publish(base, paths, branch, token, expected_digest):
-    """Verify the staged and committed generation receipt and open an ordinary reviewable PR."""
+def _commit_generated_refresh(base, paths, branch, expected_digest):
+    """Create a fresh local branch and confirm the staged and committed generation receipt."""
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     require(paths and "README.md" in paths and set(paths) <= GENERATED, "Invalid substantive publication paths")
     # Create a fresh branch only; never modify main or an existing review HEAD.
@@ -410,6 +447,12 @@ def publish(base, paths, branch, token, expected_digest):
         and generated_digest(base, paths, ref=head) == expected_digest,
         "Committed generated content changed",
     )
+    return head
+
+
+def publish(base, paths, branch, token, expected_digest):
+    """Verify the generation receipt and open an ordinary reviewable PR."""
+    head = _commit_generated_refresh(base, paths, branch, expected_digest)
     if not preflight(base):
         return
     # An empty expected value means the remote ref MUST NOT exist. It does
@@ -464,7 +507,7 @@ def prepare():
     # This step is never supplied the PAT. Do not run generators if it is
     # accidentally present; the separate publication step injects it later.
     """Generate and inspect profile changes without the publication token; defer on overlap or no substantive change."""
-    require(PAT_SECRET not in os.environ, "PR token must not be present during generation")
+    require(PAT_ENVIRONMENT_KEY not in os.environ, "PR token must not be present during generation")
     base, _branch = hosted_context()
     require(not git("status", "--porcelain=v1", "-z", "--untracked-files=all"), "Dirty checkout")
     if not preflight(base):
@@ -492,7 +535,7 @@ def publish_prepared():
     # This step does not run generators. The explicit identity/PR commands
     # receive the PAT via separate child environments; ordinary commands do not.
     """Revalidate the preparation receipt and owner token before publishing the managed branch."""
-    token = os.environ.pop(PAT_SECRET, "")
+    token = os.environ.pop(PAT_ENVIRONMENT_KEY, "")
     require_pat(token)
     base, branch = hosted_context()
     digest = os.environ.get(PREPARED_DIGEST, "")

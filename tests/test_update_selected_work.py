@@ -1,19 +1,16 @@
+"""Verify stable repository-ID resolution and last-known-good Selected Work links."""
 from __future__ import annotations
 
-import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "update_selected_work.py"
-SPEC = importlib.util.spec_from_file_location("update_selected_work", MODULE_PATH)
-assert SPEC and SPEC.loader
-MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
+from scripts import update_selected_work as MODULE
 
 
 def sample_readme() -> str:
+    """Construct the managed Selected Work region and surrounding invariant text."""
     return (
         "before\n"
         f"{MODULE.START_MARKER}\n"
@@ -37,7 +34,21 @@ def sample_readme() -> str:
 
 
 class SelectedWorkTests(unittest.TestCase):
+    """Exercise stable ID resolution, preservation and temporary failure contracts."""
+    def test_request_repo_uses_bounded_shared_https_transport(self) -> None:
+        """Use the same credential-scoped, redirect-safe transport as the profile generator."""
+        with mock.patch.object(MODULE, "request_bytes", return_value=b'{"id":100}') as fetch:
+            self.assertEqual(MODULE.request_repo(100), {"id": 100})
+            fetch.assert_called_once_with("https://api.github.com/repositories/100", user_agent=MODULE.USER_AGENT)
+        with (
+            mock.patch.object(MODULE, "request_bytes") as fetch,
+            self.assertRaises(ValueError),
+        ):
+            MODULE.request_repo(0)
+        fetch.assert_not_called()
+
     def test_update_tracks_rename_without_touching_selected_work_content(self) -> None:
+        """A repository rename updates the URL without modifying unrelated Selected Work content."""
         original = sample_readme()
         urls = {
             100: "https://github.com/luceat-lux-vestra/Project-A",
@@ -54,6 +65,7 @@ class SelectedWorkTests(unittest.TestCase):
         self.assertIn("Description B.", updated)
 
     def test_update_supports_inline_logo_in_heading(self) -> None:
+        """An inline logo in the heading does not obstruct the adjacent stable ID marker."""
         original = (
             "before\n"
             f"{MODULE.START_MARKER}\n"
@@ -81,6 +93,7 @@ class SelectedWorkTests(unittest.TestCase):
         self.assertIn("<img src=\"logo.svg\"", updated)
 
     def test_collect_repo_ids_rejects_unannotated_selected_heading(self) -> None:
+        """Every managed GitHub heading must carry an adjacent repository-ID marker."""
         block = (
             "<!-- repo-id:100 -->\n"
             "### [Project A](https://github.com/luceat-lux-vestra/Project-A)\n"
@@ -90,6 +103,7 @@ class SelectedWorkTests(unittest.TestCase):
             MODULE.collect_repo_ids(block)
 
     def test_collect_repo_ids_rejects_duplicate_ids(self) -> None:
+        """Duplicate repository IDs invalidate the Selected Work inventory."""
         block = (
             "<!-- repo-id:100 -->\n"
             "### [Project A](https://github.com/luceat-lux-vestra/Project-A)\n"
@@ -100,26 +114,33 @@ class SelectedWorkTests(unittest.TestCase):
             MODULE.collect_repo_ids(block)
 
     def test_resolve_repo_url_rejects_owner_change(self) -> None:
+        """A repository transfer to a different owner is not accepted as a rename."""
         transferred = {
             "owner": {"login": "someone-else"},
             "private": False,
             "html_url": "https://github.com/someone-else/Project-A",
         }
-        with mock.patch.object(MODULE, "request_repo", return_value=transferred):
-            with self.assertRaises(RuntimeError):
-                MODULE.resolve_repo_url(100)
+        with (
+            mock.patch.object(MODULE, 'request_repo', return_value=transferred),
+            self.assertRaises(RuntimeError),
+        ):
+            MODULE.resolve_repo_url(100)
 
     def test_resolve_repo_url_rejects_private_repository(self) -> None:
+        """A formerly public repository resolving as private is rejected."""
         private = {
             "owner": {"login": "luceat-lux-vestra"},
             "private": True,
             "html_url": "https://github.com/luceat-lux-vestra/Project-A",
         }
-        with mock.patch.object(MODULE, "request_repo", return_value=private):
-            with self.assertRaises(RuntimeError):
-                MODULE.resolve_repo_url(100)
+        with (
+            mock.patch.object(MODULE, 'request_repo', return_value=private),
+            self.assertRaises(RuntimeError),
+        ):
+            MODULE.resolve_repo_url(100)
 
     def test_main_preserves_last_known_good_on_retryable_api_failure(self) -> None:
+        """A temporary upstream failure preserves the last-known-good README in ordinary refresh mode."""
         original = sample_readme()
         with tempfile.TemporaryDirectory() as tmp:
             readme = Path(tmp) / "README.md"
@@ -137,6 +158,7 @@ class SelectedWorkTests(unittest.TestCase):
             self.assertEqual(readme.read_text(encoding="utf-8"), original)
 
     def test_main_propagates_retryable_api_failure_in_strict_mode(self) -> None:
+        """Strict PR validation propagates a retryable upstream failure."""
         original = sample_readme()
         with tempfile.TemporaryDirectory() as tmp:
             readme = Path(tmp) / "README.md"
@@ -149,12 +171,13 @@ class SelectedWorkTests(unittest.TestCase):
                     "resolve_repo_url",
                     side_effect=MODULE.TemporaryGitHubError("temporary failure"),
                 ),
+                self.assertRaises(MODULE.TemporaryGitHubError),
             ):
-                with self.assertRaises(MODULE.TemporaryGitHubError):
-                    MODULE.main()
+                MODULE.main()
             self.assertEqual(readme.read_text(encoding="utf-8"), original)
 
     def test_missing_markers_fail_instead_of_silently_succeeding(self) -> None:
+        """Missing section markers fail explicitly instead of producing a successful no-op."""
         with self.assertRaises(RuntimeError):
             MODULE.update_selected_work("no markers here", lambda _: "unused")
 
