@@ -522,7 +522,7 @@ def _youtrack_identity(raw: dict[str, Any], seen: set[str]) -> str:
 
 
 def _youtrack_classification(raw: dict[str, Any]) -> dict[str, str]:
-    """Require one authoritative Type and State value before ranking a report."""
+    """Validate present Type and State fields; absent fields are ineligible."""
     custom_fields = raw.get("customFields")
     if not isinstance(custom_fields, list):
         raise TypeError("YouTrack issue fields are invalid")
@@ -537,8 +537,6 @@ def _youtrack_classification(raw: dict[str, Any]) -> dict[str, str]:
         if name in classification or not isinstance(value, dict) or not isinstance(value.get("name"), str):
             raise RuntimeError("YouTrack issue classification is invalid")
         classification[name] = value["name"]
-    if set(classification) != {"State", "Type"}:
-        raise RuntimeError("YouTrack issue classification is incomplete")
     return classification
 
 
@@ -563,9 +561,9 @@ def _youtrack_evidence(raw: dict[str, Any]) -> tuple[str | None, str, int, datet
 def _youtrack_candidate(raw: dict[str, Any], identity: str) -> tuple[int, datetime, str, str, str] | None:
     """Score an eligible bug and escape its title for literal Markdown display."""
     classification = _youtrack_classification(raw)
-    state = classification["State"]
+    state = classification.get("State", "")
     eligible_states = {"Open", "In Progress", "Reopened", "Submitted", "Fixed", "Verified"}
-    if classification["Type"] != "Bug" or state not in eligible_states:
+    if classification.get("Type") != "Bug" or state not in eligible_states:
         return None
     body, title, comments, created = _youtrack_evidence(raw)
     score = _upstream_evidence_score({"body": body, "comments": comments})
@@ -596,6 +594,38 @@ def _youtrack_page(page: int) -> list[dict[str, Any]]:
     return batch
 
 
+def _youtrack_public_row(raw: Any) -> dict[str, Any] | None:
+    """Require known visibility; never retain restricted issue content."""
+    if not isinstance(raw, dict):
+        raise TypeError("YouTrack issue search returned an invalid issue")
+    visibility = raw.get("visibility")
+    if not isinstance(visibility, dict):
+        raise RuntimeError("YouTrack issue visibility is invalid")
+    if visibility.get("$type") == "LimitedVisibility":
+        return None
+    if visibility != {"$type": "UnlimitedVisibility"}:
+        raise RuntimeError("YouTrack issue visibility is invalid")
+    return raw
+
+
+def _youtrack_snapshot() -> tuple[list[dict[str, Any] | None], bool]:
+    """Read a bounded complete population, probing once at the exact boundary."""
+    rows: list[dict[str, Any] | None] = []
+    seen: set[str] = set()
+    for page in range(YOUTRACK_PAGE_LIMIT):
+        batch = _youtrack_page(page)
+        for raw in batch:
+            public = _youtrack_public_row(raw)
+            if public is not None:
+                _youtrack_identity(public, seen)
+            rows.append(public)
+        if len(batch) < YOUTRACK_PAGE_SIZE:
+            return rows, page > 0
+    if _youtrack_page(YOUTRACK_PAGE_LIMIT):
+        raise RuntimeError("YouTrack issue search exceeds verification limit")
+    return rows, True
+
+
 def _youtrack_notable_report() -> list[str]:
     """Select one evidence-rich public report, independently of GitHub slots.
 
@@ -607,23 +637,15 @@ def _youtrack_notable_report() -> list[str]:
         return []
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", YOUTRACK_REPORTER):
         raise RuntimeError("YouTrack reporter identity is invalid")
-    seen: set[str] = set()
-    candidates: list[tuple[int, datetime, str, str, str]] = []
-    for page in range(YOUTRACK_PAGE_LIMIT):
-        batch = _youtrack_page(page)
-        for raw in batch:
-            if not isinstance(raw, dict):
-                raise TypeError("YouTrack issue search returned an invalid issue")
-            # Do not process, serialize or report any restricted title/body.
-            if raw.get("visibility") != {"$type": "UnlimitedVisibility"}:
-                continue
-            candidate = _youtrack_candidate(raw, _youtrack_identity(raw, seen))
-            if candidate is not None:
-                candidates.append(candidate)
-        if len(batch) < YOUTRACK_PAGE_SIZE:
-            break
-    else:
-        raise RuntimeError("YouTrack issue search exceeds verification limit")
+    rows, paginated = _youtrack_snapshot()
+    # Offset pagination is not atomic: require two equal complete observations
+    # when crossing a page boundary, rather than accepting a shifted ranking.
+    if paginated and _youtrack_snapshot()[0] != rows:
+        raise RuntimeError("YouTrack issue population changed during verification")
+    candidates = [
+        candidate for raw in rows if raw is not None
+        if (candidate := _youtrack_candidate(raw, raw["idReadable"])) is not None
+    ]
     if not candidates:
         return []
     _, created, identity, title, state = max(candidates)
@@ -1126,14 +1148,26 @@ def _all_recent_entries_expired(entries: list[str], cutoff: date) -> bool:
     return bool(entries)
 
 
+def _github_notable_lines(lines: list[str]) -> list[str]:
+    """Exclude the independent YouTrack lane from GitHub regression checks."""
+    return [line for line in lines if not line.startswith("- **Issue · YouTrack · ")]
+
+
 def _reject_empty_regression(readme: str, section: str, lines: list[str]) -> None:
     empty = {"notable": EMPTY_NOTABLE, "contrib": EMPTY_RECENT}.get(section)
-    if empty is None or lines != [empty]:
+    if empty is None:
+        return
+    if section == "notable":
+        # The independent YouTrack lane must not mask loss of GitHub evidence.
+        lines = _github_notable_lines(lines) or [EMPTY_NOTABLE]
+    if lines != [empty]:
         return
     start, end = SECTIONS[section]
     if start in readme and end in readme:
         prior = readme.split(start, 1)[1].split(end, 1)[0]
         entries = [line for line in prior.splitlines() if line.startswith("- ")]
+        if section == "notable":
+            entries = _github_notable_lines(entries)
         if entries and not (section == "contrib" and _all_recent_entries_expired(entries, _recent_cutoff().date())):
             raise RuntimeError(f"GitHub {section} unexpectedly empty; retain prior verified snapshot")
 

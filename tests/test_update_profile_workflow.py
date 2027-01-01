@@ -14,7 +14,12 @@ class UpdateProfileWorkflowTest(unittest.TestCase):
         source = Path('.github/workflows/update-profile.yml').read_text(encoding='utf-8')
         self.assertEqual(source.count('YOUTRACK_REPORTER: heathkimdev'), 1)
         prepare, publish = source.split('name: Open ordinary refresh PR from qualified content', 1)
-        self.assertIn('YOUTRACK_REPORTER: heathkimdev', prepare)
+        before, step = prepare.split('        id: prepare\n', 1)
+        self.assertNotIn('YOUTRACK_REPORTER', before)
+        env, run = step.split('        run: ', 1)
+        self.assertIn('        env:\n', env)
+        self.assertIn('          YOUTRACK_REPORTER: heathkimdev\n', env)
+        self.assertNotIn('YOUTRACK_REPORTER', run)
         self.assertNotIn('YOUTRACK_REPORTER', publish)
 
     def test_writing_and_knowledge_keeps_ek_outside_feed_managed_publications(self):

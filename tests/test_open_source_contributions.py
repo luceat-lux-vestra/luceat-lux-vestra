@@ -1029,6 +1029,7 @@ class YouTrackReportTest(unittest.TestCase):
             youtrack_issue(6, state="Answered"),
             youtrack_issue(7, state="Incomplete"),
             youtrack_issue(8, kind="Feature"),
+            youtrack_issue(9, state="[Open](https://example.invalid)"),
         ]
         with patch.object(subject, "request_bytes", return_value=json.dumps([old, new, short, *excluded]).encode()) as call:
             lines = subject._youtrack_notable_report()
@@ -1053,12 +1054,12 @@ class YouTrackReportTest(unittest.TestCase):
         """Missing visibility must never be treated as proof of public access."""
         raw = youtrack_issue()
         del raw["visibility"]
-        with patch.object(subject, "request_bytes", return_value=json.dumps([raw]).encode()):
-            self.assertEqual(subject._youtrack_notable_report(), [])
+        with patch.object(subject, "request_bytes", return_value=json.dumps([raw]).encode()), self.assertRaises(RuntimeError):
+            subject._youtrack_notable_report()
 
     def test_incorrect_public_author_and_malformed_classification_fail(self):
         """Reject public rows with malformed identity, metadata, or creation time."""
-        for raw in (youtrack_issue(reporter="another"), {**youtrack_issue(), "customFields": []},
+        for raw in (youtrack_issue(reporter="another"), {**youtrack_issue(), "customFields": [{"name": "Type", "value": []}]},
                     {**youtrack_issue(), "created": True}, {**youtrack_issue(), "idReadable": "TEST-1/unsafe"}):
             with (
                 self.subTest(raw=raw["idReadable"]),
@@ -1072,11 +1073,11 @@ class YouTrackReportTest(unittest.TestCase):
         top = youtrack_issue(1, created=1798300000000)
         next_row = youtrack_issue(2)
         with patch.object(subject, "YOUTRACK_PAGE_SIZE", 1), patch.object(
-            subject, "request_bytes", side_effect=[json.dumps([top]).encode(), json.dumps([next_row]).encode(), b"[]"]
+            subject, "request_bytes", side_effect=[json.dumps([top]).encode(), json.dumps([next_row]).encode(), b"[]"] * 2
         ) as calls:
             self.assertIn("TEST-2", subject._youtrack_notable_report()[0])
         self.assertEqual([urllib.parse.parse_qs(urllib.parse.urlparse(c.args[0]).query)["$skip"]
-                          for c in calls.call_args_list], [["0"], ["1"], ["2"]])
+                          for c in calls.call_args_list], [["0"], ["1"], ["2"]] * 2)
         with (
             patch.object(subject, "YOUTRACK_PAGE_SIZE", 1),
             patch.object(subject, "request_bytes", return_value=json.dumps([top]).encode()),
@@ -1089,8 +1090,46 @@ class YouTrackReportTest(unittest.TestCase):
         with (
             patch.object(subject, "YOUTRACK_PAGE_SIZE", 1),
             patch.object(subject, "YOUTRACK_PAGE_LIMIT", 2),
-            patch.object(subject, "request_bytes", side_effect=[json.dumps([youtrack_issue(n)]).encode() for n in (1, 2)]),
+            patch.object(subject, "request_bytes", side_effect=[json.dumps([youtrack_issue(n)]).encode() for n in (1, 2, 3)]),
             self.assertRaises(RuntimeError),
+        ):
+            subject._youtrack_notable_report()
+
+    def test_exact_page_limit_accepts_exhausted_population(self):
+        """At the budget boundary require an empty probe and stable second scan."""
+        pages = [json.dumps([youtrack_issue(n)]).encode() for n in (1, 2)] + [b"[]"]
+        with (
+            patch.object(subject, "YOUTRACK_PAGE_SIZE", 1),
+            patch.object(subject, "YOUTRACK_PAGE_LIMIT", 2),
+            patch.object(subject, "request_bytes", side_effect=pages * 2) as calls,
+        ):
+            self.assertIn("TEST-2", subject._youtrack_notable_report()[0])
+        self.assertEqual(calls.call_count, 6)
+
+    def test_pagination_population_shift_fails_closed(self):
+        """A deletion before the next offset cannot silently lose a candidate."""
+        pages = [json.dumps([youtrack_issue(n)]).encode() for n in (1, 3)] + [b"[]"]
+        stable = [json.dumps([youtrack_issue(n)]).encode() for n in (2, 3)] + [b"[]"]
+        with (
+            patch.object(subject, "YOUTRACK_PAGE_SIZE", 1),
+            patch.object(subject, "request_bytes", side_effect=pages + stable),
+            self.assertRaisesRegex(RuntimeError, "population changed"),
+        ):
+            subject._youtrack_notable_report()
+
+    def test_missing_classification_is_ineligible(self):
+        """Projects without a Type or State field must not block other reports."""
+        raw = youtrack_issue()
+        raw["customFields"] = []
+        with patch.object(subject, "request_bytes", return_value=json.dumps([raw, youtrack_issue(2)]).encode()):
+            self.assertIn("TEST-2", subject._youtrack_notable_report()[0])
+
+    def test_unknown_visibility_fails_closed(self):
+        """Unknown visibility is not equivalent to explicitly restricted access."""
+        raw = youtrack_issue(visibility="UnexpectedVisibility")
+        with (
+            patch.object(subject, "request_bytes", return_value=json.dumps([raw]).encode()),
+            self.assertRaisesRegex(RuntimeError, "visibility"),
         ):
             subject._youtrack_notable_report()
 

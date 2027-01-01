@@ -79,6 +79,23 @@ class ProfileRefreshTest(unittest.TestCase):
                 assets.assert_not_called()
                 self.assertEqual(self.readme_path.read_text(encoding="utf-8"), README)
 
+    def test_youtrack_cannot_mask_empty_github_notable_lane(self):
+        """A valid YouTrack report must not erase prior verified GitHub entries."""
+        youtrack = "- **Issue · YouTrack · Open** · [JetBrains TEST-1: Report](https://youtrack.jetbrains.com/issue/TEST-1)"
+        with (
+            patch.object(update_profile, "README_PATH", self.readme_path),
+            patch.object(update_profile, "latest_writing", return_value=["- new writing"]),
+            patch.object(update_profile, "notable_external_contributions", return_value=([youtrack], set())),
+            patch.object(update_profile, "external_contributions", return_value=["- new contribution"]),
+            patch.object(update_profile, "generate_github_assets") as assets,
+        ):
+            self.assertEqual(update_profile.main(), 1)
+        assets.assert_not_called()
+        self.assertEqual(self.readme_path.read_text(encoding="utf-8"), README)
+        prior = README.replace("- old notable", youtrack)
+        update_profile._reject_empty_regression(prior, "notable", [youtrack])
+        update_profile._reject_empty_regression(prior, "notable", [update_profile.EMPTY_NOTABLE])
+
     def test_expired_recent_snapshot_can_be_replaced_with_verified_empty(self):
         expired = README.replace("- old contribution", "- verified old contribution — 2025-12-31")
         self.readme_path.write_text(expired, encoding="utf-8")
