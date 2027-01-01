@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, sentinel
 
 from scripts import publish_profile_refresh as refresh
 
@@ -15,6 +15,7 @@ OTHER = "b" * 40
 BRANCH = "automation/profile-refresh-41-1"
 DUMMY_PAT = "github_pat_INERT_TEST_FIXTURE"
 DUMMY_CLASSIC_PAT = "ghp_INERT_CLASSIC_FIXTURE"
+NATIVE_TEST_CREDENTIAL = str(sentinel.native_auth)
 
 
 def pr(number=25, branch="docs/profile", managed=False):
@@ -52,7 +53,8 @@ class WorkflowContractTests(unittest.TestCase):
 
 class PreflightTests(unittest.TestCase):
     """Exercise the live-inventory safety fences using deterministic provider fixtures."""
-    def check(self, pulls, files, bases=(SHA, SHA)):
+    @staticmethod
+    def check(pulls, files, bases=(SHA, SHA)):
         """Evaluate the preflight guard against controlled PR and base snapshots."""
         with patch.object(refresh, "current_main", side_effect=bases), \
                 patch.object(refresh, "paginated", return_value=iter(pulls)), \
@@ -172,10 +174,37 @@ class PatScopeTests(unittest.TestCase):
         with patch.object(refresh.shutil, "which", return_value="/usr/bin/gh"):
             self.assertEqual(refresh.executable_path("gh"), "/usr/bin/gh")
 
+    def test_runner_denies_unapproved_commands_before_subprocess(self):
+        """The publication helpers reject arbitrary executables and unrelated Git operations."""
+        with (
+            patch.object(refresh.subprocess, "run") as run,
+            patch.object(refresh.subprocess, "check_output") as output,
+        ):
+            for args in (("sh", "-c", "true"), ("git", "reset"), (refresh.sys.executable, "unexpected.py")):
+                with self.subTest(args=args), self.assertRaises(RuntimeError):
+                    refresh.run(*args)
+            with self.assertRaises(RuntimeError):
+                refresh.git("push", "origin")
+            run.assert_not_called()
+            output.assert_not_called()
+
+    def test_inventory_uses_only_fixed_https_repository_routes(self):
+        """Avoid CLI command parsing while inventory uses the ordinary native token."""
+        path = f"repos/{refresh.REPOSITORY}/pulls?state=open&base=main&per_page=100&page=1"
+        with patch.object(refresh, "github_json", return_value=[]) as fetch:
+            self.assertEqual(refresh.api(path), [])
+            fetch.assert_called_once_with("/" + path)
+        with (
+            patch.object(refresh, "github_json") as fetch,
+            self.assertRaisesRegex(RuntimeError, "inventory path"),
+        ):
+            refresh.api("repos/other/project/pulls")
+        fetch.assert_not_called()
+
     def test_pat_identity_fixed_host_login_only_and_no_native_fallback(self):
         """The owner check uses only the fixed GitHub host and the publication credential."""
         with (
-            patch.dict(os.environ, {'GH_TOKEN': 'native-fixture', 'GITHUB_TOKEN': 'native-fixture', refresh.PAT_ENVIRONMENT_KEY: DUMMY_PAT, 'GH_DEBUG': 'api', 'GH_HOST': 'example.invalid'}),
+            patch.dict(os.environ, {'GH_TOKEN': NATIVE_TEST_CREDENTIAL, 'GITHUB_TOKEN': NATIVE_TEST_CREDENTIAL, refresh.PAT_ENVIRONMENT_KEY: DUMMY_PAT, 'GH_DEBUG': 'api', 'GH_HOST': 'example.invalid'}),
             patch.object(refresh.subprocess, 'check_output', return_value=(refresh.OWNER.upper() + '\n').encode()) as call,
         ):
             refresh.verify_pat_owner(DUMMY_PAT)
@@ -186,7 +215,7 @@ class PatScopeTests(unittest.TestCase):
             self.assertEqual(env["GH_TOKEN"], DUMMY_PAT)
             for name in ("GITHUB_TOKEN", refresh.PAT_ENVIRONMENT_KEY, "GH_DEBUG", "GH_HOST"):
                 self.assertNotIn(name, env)
-            self.assertEqual(os.environ["GH_TOKEN"], "native-fixture")
+            self.assertEqual(os.environ["GH_TOKEN"], NATIVE_TEST_CREDENTIAL)
         with (
             patch.object(refresh.subprocess, 'check_output', return_value=b'unrelated-owner\n'),
             self.assertRaisesRegex(RuntimeError, 'expected account'),
@@ -216,7 +245,8 @@ class PatScopeTests(unittest.TestCase):
 
 class PrCreationReceiptTests(unittest.TestCase):
     """Classify successful, explicitly rejected and uncertain HTTP receipts."""
-    def response(self, status, body=b"{}"):
+    @staticmethod
+    def response(status, body=b"{}"):
         # Actual gh api --include format: status LF, headers CRLF.
         """Construct a GitHub CLI response with its actual mixed line endings."""
         return f"HTTP/2.0 {status} status\nContent-Type: application/json\r\n\r\n".encode() + body
@@ -350,7 +380,8 @@ class LocalGitTests(unittest.TestCase):
         self.git("commit", "-qm", "base")
         self.base = self.git("rev-parse", "HEAD").strip()
 
-    def git(self, *args):
+    @staticmethod
+    def git(*args):
         """Run a local fixture Git command and return its text output."""
         return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL)
 
@@ -534,14 +565,14 @@ class LocalGitTests(unittest.TestCase):
         """Construct the trusted workflow event environment for the fixture."""
         return {"GITHUB_REPOSITORY": refresh.REPOSITORY, "GITHUB_REF": refresh.BASE_REF,
                 "GITHUB_SHA": self.base, "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "1",
-                "GH_TOKEN": "native-fixture", "GITHUB_TOKEN": "native-fixture",
+                "GH_TOKEN": NATIVE_TEST_CREDENTIAL, "GITHUB_TOKEN": NATIVE_TEST_CREDENTIAL,
                 "GITHUB_OUTPUT": str(self.root / "prepare-output")}
 
     def check_native(self, *_args):
         """Assert that ordinary subprocesses do not inherit the publication credential."""
         self.assertNotIn(refresh.PAT_ENVIRONMENT_KEY, os.environ)
-        self.assertEqual(os.environ["GH_TOKEN"], "native-fixture")
-        self.assertEqual(os.environ["GITHUB_TOKEN"], "native-fixture")
+        self.assertEqual(os.environ["GH_TOKEN"], NATIVE_TEST_CREDENTIAL)
+        self.assertEqual(os.environ["GITHUB_TOKEN"], NATIVE_TEST_CREDENTIAL)
 
     def prepare_digest(self, generator):
         """Qualify the prepared fixture and return its generation digest."""

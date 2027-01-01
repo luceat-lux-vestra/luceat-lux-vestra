@@ -10,6 +10,11 @@ from pathlib import Path
 from urllib.parse import urlencode
 from xml.parsers import expat
 
+if __package__:
+    from .update_profile import github_json
+else:
+    from update_profile import github_json
+
 REPOSITORY = "luceat-lux-vestra/luceat-lux-vestra"
 OWNER = REPOSITORY.split("/", 1)[0]
 PAT_ENVIRONMENT_KEY = "PROFILE_REFRESH_PR_TOKEN"
@@ -43,26 +48,42 @@ def require(condition, message):
 
 
 def executable_path(name):
-    """Resolve a host-provided executable once per invocation without accepting relative paths."""
+    """Accept only the workflow's host Git, GitHub CLI or running Python interpreter."""
+    require(name in ("git", "gh", sys.executable), "Unexpected workflow executable")
     path = shutil.which(name)
     require(path is not None and Path(path).is_absolute(), f"Missing absolute executable path: {name}")
+    if name != sys.executable:
+        require(not Path(path).resolve().is_relative_to(Path.cwd().resolve()), "Executable resolved inside checkout")
     return path
 
 
 def git(*args):
-    """Run a Git command and return its raw stdout bytes for exact comparison."""
-    return subprocess.check_output([executable_path("git"), *args])
+    """Run only read-only Git operations and return stdout for exact comparison."""
+    require(args and args[0] in ("status", "diff", "show", "rev-parse"), "Unexpected Git read operation")
+    return subprocess.check_output([executable_path("git"), *args], shell=False)
 
 
 def run(*args):
-    """Execute a command and propagate any nonzero exit status."""
-    subprocess.run((executable_path(args[0]), *args[1:]), check=True)
+    """Run only fixed generators and approved Git publication subcommands without a shell."""
+    require(args, "Missing workflow command")
+    if args[0] == sys.executable:
+        require(args[1:] in (
+            ("scripts/update_selected_work.py",), ("scripts/update_profile.py",),
+            ("scripts/render_github_overview.py",),
+        ), "Unexpected profile generator")
+    else:
+        require(args[0] == "git" and len(args) > 1 and args[1] in ("switch", "add", "diff", "-c", "push"),
+                "Unexpected Git publication operation")
+    subprocess.run((executable_path(args[0]), *args[1:]), check=True, shell=False)
 
 
-def api(path, *args):
-    """Read a GitHub REST response through the workflow CLI and decode its JSON."""
-    result = subprocess.check_output([executable_path("gh"), "api", path, *args])
-    return json.loads(result)
+def api(path):
+    """Use the native token and bounded GitHub HTTPS transport for the fixed repository inventory."""
+    require(re.fullmatch(
+        rf"repos/{re.escape(REPOSITORY)}/(?:git/ref/heads/main|pulls(?:/[1-9][0-9]*(?:/files)?)?)(?:\?[A-Za-z0-9_&=%+.-]+)?",
+        path,
+    ), "Unexpected GitHub inventory path")
+    return github_json("/" + path)
 
 
 def paginated(path):
@@ -231,6 +252,7 @@ def validate_generated_svg(path):
     text = data.decode("utf-8")
     roots = []
     parser = expat.ParserCreate(namespace_separator="}")
+
     def start(name, _attributes):
         """Capture the root tag without retaining a full XML tree."""
         if not roots:
@@ -356,7 +378,7 @@ def verify_pat_owner(token):
     try:
         login = subprocess.check_output(
             [executable_path("gh"), "api", "--hostname", "github.com", "user", "--jq", ".login"],
-            env=pat_environment(token), stderr=subprocess.PIPE,
+            env=pat_environment(token), stderr=subprocess.PIPE, shell=False,
         ).decode("utf-8").strip()
     except (subprocess.CalledProcessError, UnicodeDecodeError, OSError):
         raise RuntimeError("Profile PR token identity could not be verified") from None
@@ -371,7 +393,7 @@ def create_profile_pr(branch, token):
             [executable_path("gh"), "api", "--hostname", "github.com", "--include", f"repos/{REPOSITORY}/pulls", "--method", "POST",
              "-f", f"title={TITLE}", "-f", f"head={branch}", "-f", "base=main",
              "-f", f"body={MARKER}\nGenerated README sections and profile SVGs only. Ordinary review and merge required."],
-            env=pat_environment(token), stderr=subprocess.PIPE,
+            env=pat_environment(token), stderr=subprocess.PIPE, shell=False,
         )
     except subprocess.CalledProcessError as exc:
         # Only documented, explicit creation-rejection responses qualify for
