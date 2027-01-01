@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 if __package__:
-    from .update_profile import request_bytes
+    from .update_profile import RequestHeaders, request_bytes
 else:
-    from update_profile import request_bytes
+    from update_profile import RequestHeaders, request_bytes
 
 USER = os.environ.get("GITHUB_USER", "luceat-lux-vestra")
 README_PATH = Path(os.environ.get("README_PATH", "README.md"))
@@ -45,7 +45,7 @@ def request_repo(repo_id: int) -> dict[str, Any]:
     if type(repo_id) is not int or repo_id <= 0:
         raise ValueError("Repository ID must be a positive integer")
     try:
-        data = request_bytes(f"{GITHUB_API}/repositories/{repo_id}", user_agent=USER_AGENT)
+        data = request_bytes(f"{GITHUB_API}/repositories/{repo_id}", negotiation=RequestHeaders(user_agent=USER_AGENT))
         return json.loads(data.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code in {403, 429} or exc.code >= 500:

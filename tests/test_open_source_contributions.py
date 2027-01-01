@@ -1142,7 +1142,7 @@ class YouTrackReportTest(unittest.TestCase):
         url = urllib.parse.urlparse(call.call_args.args[0])
         self.assertEqual((url.scheme, url.netloc, url.path), ("https", "youtrack.jetbrains.com", "/api/issues"))
         self.assertEqual(urllib.parse.parse_qs(url.query)["query"], ["by: reporter sort by: created desc"])
-        self.assertEqual(call.call_args.kwargs, {"accept": "application/json", "authenticated": False})
+        self.assertEqual(call.call_args.kwargs, {"negotiation": subject.RequestHeaders(accept="application/json"), "authenticated": False})
 
     def test_disabled_source_does_not_make_network_calls(self):
         """Keep the optional source entirely inert when no reporter is configured."""
@@ -1216,6 +1216,25 @@ class YouTrackReportTest(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "population changed"),
         ):
             subject._youtrack_notable_report()
+
+    def test_youtrack_identity_retains_ascii_digit_contract(self):
+        """The concise digit class must not broaden accepted IDs to Unicode digits."""
+        for identity in ("TEST-1２", "TEST２-1", "TEST-01", "TEST-٠", "test-1"):
+            with self.subTest(identity=identity), self.assertRaisesRegex(RuntimeError, "identity or author"):
+                subject._youtrack_identity({**youtrack_issue(), "idReadable": identity}, set())
+        seen = set()
+        identity = subject._youtrack_identity({**youtrack_issue(), "idReadable": "TEST2-12"}, seen)
+        self.assertEqual(identity, "TEST2-12")
+        self.assertEqual(seen, {"TEST2-12"})
+
+    def test_youtrack_evidence_rejects_each_invalid_field(self):
+        """Independent field validation retains the exact failure contract."""
+        for name, value in (
+            ("description", []), ("summary", " "), ("commentsCount", True),
+            ("commentsCount", -1), ("created", False), ("created", 0),
+        ):
+            with self.subTest(field=name, value=value), self.assertRaisesRegex(RuntimeError, "evidence is invalid"):
+                subject._youtrack_evidence({**youtrack_issue(), name: value})
 
     def test_missing_classification_is_ineligible(self):
         """Projects without a Type or State field must not block other reports."""

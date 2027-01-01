@@ -54,6 +54,29 @@ class ProfileTransportSecurityTest(TestCase):
                     self.assertEqual(req.get_header("X-github-api-version"), "2022-11-28" if authorized else None)
                     self.assertIsInstance(build.call_args.args[0], profile._SameOriginHTTPSRedirect)
 
+    def test_content_negotiation_and_http_methods(self):
+        """Preserve the custom headers, HTTP methods, and body of supported request modes."""
+        negotiation = profile.RequestHeaders(accept="application/xml", user_agent="test-agent")
+        payload = b'{"query":"test"}'
+        with (
+            patch.object(profile, "TOKEN", "synthetic-token"),
+            patch.object(profile.urllib.request, "build_opener") as build,
+        ):
+            response = build.return_value.open.return_value.__enter__.return_value
+            response.read.return_value = b"ok"
+            for data, method in ((None, "GET"), (payload, "POST"), (b"", "POST")):
+                with self.subTest(method=method, data=data):
+                    self.assertEqual(profile.request_bytes(
+                        "https://api.github.com/graphql", negotiation=negotiation, data=data
+                    ), b"ok")
+                    req = build.return_value.open.call_args.args[0]
+                    self.assertEqual(req.get_method(), method)
+                    self.assertEqual(req.data, data)
+                    self.assertEqual(req.get_header("Accept"), "application/xml")
+                    self.assertEqual(req.get_header("User-agent"), "test-agent")
+                    self.assertEqual(req.get_header("Content-type"), "application/json" if data is not None else None)
+                    self.assertEqual(req.get_header("Authorization"), "Bearer synthetic-token")
+
     def test_same_origin_https_redirect_preserves_request_behavior(self):
         """Allow canonical same-origin redirects while retaining authorization."""
         handler = profile._SameOriginHTTPSRedirect()

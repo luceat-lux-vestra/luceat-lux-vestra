@@ -31,6 +31,7 @@ YOUTRACK_REPORTER = os.environ.get("YOUTRACK_REPORTER", "")
 YOUTRACK_ORIGIN = "https://youtrack.jetbrains.com"
 YOUTRACK_PAGE_SIZE = 42
 YOUTRACK_PAGE_LIMIT = 10
+YOUTRACK_TYPE_KEY = "$type"
 USER_AGENT = "luceat-lux-vestra-profile-updater/2.0"
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 MAX_RSS_BYTES = 8 * 1024 * 1024
@@ -74,24 +75,33 @@ class _SameOriginHTTPSRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+@dataclasses.dataclass(frozen=True)
+class RequestHeaders:
+    """Public content-negotiation headers shared by GET and POST requests."""
+
+    accept: str = "application/vnd.github+json"
+    user_agent: str = USER_AGENT
+
+
+DEFAULT_REQUEST_HEADERS = RequestHeaders()
+
+
 def request_bytes(
     url: str,
     *,
-    accept: str = "application/vnd.github+json",
-    method: str = "GET",
+    negotiation: RequestHeaders = DEFAULT_REQUEST_HEADERS,
     data: bytes | None = None,
     authenticated: bool = True,
-    user_agent: str = USER_AGENT,
 ) -> bytes:
-    """Fetch bounded HTTPS data without sending GitHub credentials off-origin."""
+    """Fetch bounded HTTPS data with origin-scoped credentials; a body selects POST."""
     origin = _https_origin(url)
-    headers = {"User-Agent": user_agent, "Accept": accept}
+    headers = {"User-Agent": negotiation.user_agent, "Accept": negotiation.accept}
     if authenticated and TOKEN and origin == _https_origin(GITHUB_API):
         headers["Authorization"] = f"Bearer {TOKEN}"
         headers["X-GitHub-Api-Version"] = "2022-11-28"
     if data is not None:
         headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(url, headers=headers, method=method, data=data)
+    request = urllib.request.Request(url, headers=headers, data=data)
     opener = urllib.request.build_opener(_SameOriginHTTPSRedirect())
     with opener.open(request, timeout=30) as response:
         body = response.read(MAX_RESPONSE_BYTES + 1)
@@ -121,7 +131,7 @@ def github_graphql(query: str, variables: dict[str, Any]) -> dict[str, Any]:
     if not TOKEN:
         raise RuntimeError("GITHUB_TOKEN is required for GraphQL profile metrics")
     payload = json.dumps({"query": query, "variables": variables}).encode("utf-8")
-    result = json.loads(request_bytes(GITHUB_GRAPHQL, method="POST", data=payload).decode("utf-8"))
+    result = json.loads(request_bytes(GITHUB_GRAPHQL, data=payload).decode("utf-8"))
     if result.get("errors"):
         raise RuntimeError(f"GitHub GraphQL error: {result['errors']}")
     return result["data"]
@@ -286,7 +296,9 @@ def _parse_public_rss(data: bytes) -> list[dict[str, str]]:
 def latest_writing() -> list[str]:
     """Rank the five newest English articles using canonical locale manifests before title heuristics."""
     locale_by_slug = article_locale_slugs()
-    data = request_bytes(BLOG_FEED, accept="application/rss+xml, application/xml;q=0.9, */*;q=0.8")
+    data = request_bytes(
+        BLOG_FEED, negotiation=RequestHeaders(accept="application/rss+xml, application/xml;q=0.9, */*;q=0.8")
+    )
     items = _parse_public_rss(data)
     posts: list[tuple[datetime, str, str]] = []
     for item in items:
@@ -675,15 +687,13 @@ def _youtrack_identity(raw: dict[str, Any], seen: set[str]) -> str:
     """Bind an explicitly public row to the configured reporter and unique issue ID."""
     identity = raw.get("idReadable")
     reporter = raw.get("reporter")
-    if (
-        not isinstance(identity, str)
-        or not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", identity)
-        or not isinstance(reporter, dict)
-        or reporter.get("login") != YOUTRACK_REPORTER
-        or raw.get("$type") != "Issue"
-        or identity in seen
-    ):
-        raise RuntimeError("YouTrack issue identity or author could not be verified")
+    message = "YouTrack issue identity or author could not be verified"
+    if not isinstance(identity, str) or not re.fullmatch(r"[A-Z][A-Z\d]*-[1-9]\d*", identity, re.ASCII):
+        raise RuntimeError(message)
+    if not isinstance(reporter, dict) or reporter.get("login") != YOUTRACK_REPORTER:
+        raise RuntimeError(message)
+    if raw.get(YOUTRACK_TYPE_KEY) != "Issue" or identity in seen:
+        raise RuntimeError(message)
     seen.add(identity)
     return identity
 
@@ -713,13 +723,15 @@ def _youtrack_evidence(raw: dict[str, Any]) -> tuple[str | None, str, int, datet
     """Validate the evidence fields and normalize the creation time to UTC."""
     body, title = raw.get("description"), raw.get("summary")
     comments, created_ms = raw.get("commentsCount"), raw.get("created")
-    if (
-        body is not None and not isinstance(body, str)
-        or not isinstance(title, str) or not title.strip()
-        or type(comments) is not int or comments < 0
-        or type(created_ms) is not int or created_ms <= 0
-    ):
-        raise RuntimeError("YouTrack issue evidence is invalid")
+    message = "YouTrack issue evidence is invalid"
+    if body is not None and not isinstance(body, str):
+        raise RuntimeError(message)
+    if not isinstance(title, str) or not title.strip():
+        raise RuntimeError(message)
+    if type(comments) is not int or comments < 0:
+        raise RuntimeError(message)
+    if type(created_ms) is not int or created_ms <= 0:
+        raise RuntimeError(message)
     try:
         created = datetime.fromtimestamp(created_ms / 1000, UTC)
     except (OverflowError, OSError, ValueError) as exc:
@@ -747,7 +759,7 @@ def _youtrack_candidate(raw: dict[str, Any], identity: str) -> tuple[int, dateti
 def _youtrack_page(page: int) -> list[dict[str, Any]]:
     """Fetch a bounded page anonymously from the fixed JetBrains issue endpoint."""
     fields = (
-        "idReadable,summary,description,reporter(login),created,visibility($type),"
+        f"idReadable,summary,description,reporter(login),created,visibility({YOUTRACK_TYPE_KEY}),"
         "customFields(name,value(name)),commentsCount"
     )
     params = {
@@ -757,7 +769,7 @@ def _youtrack_page(page: int) -> list[dict[str, Any]]:
         "$skip": page * YOUTRACK_PAGE_SIZE,
     }
     url = f"{YOUTRACK_ORIGIN}/api/issues?{urllib.parse.urlencode(params)}"
-    batch = json.loads(request_bytes(url, accept="application/json", authenticated=False))
+    batch = json.loads(request_bytes(url, negotiation=RequestHeaders(accept="application/json"), authenticated=False))
     if not isinstance(batch, list) or len(batch) > YOUTRACK_PAGE_SIZE:
         raise RuntimeError("YouTrack issue search returned an invalid page")
     return batch
@@ -770,9 +782,9 @@ def _youtrack_public_row(raw: Any) -> dict[str, Any] | None:
     visibility = raw.get("visibility")
     if not isinstance(visibility, dict):
         raise TypeError("YouTrack issue visibility is invalid")
-    if visibility.get("$type") == "LimitedVisibility":
+    if visibility.get(YOUTRACK_TYPE_KEY) == "LimitedVisibility":
         return None
-    if visibility != {"$type": "UnlimitedVisibility"}:
+    if visibility != {YOUTRACK_TYPE_KEY: "UnlimitedVisibility"}:
         raise RuntimeError("YouTrack issue visibility is invalid")
     return raw
 
@@ -837,14 +849,10 @@ def _verified_fix_event(
     pr = source.get("pull_request") or {}
     merged = str(pr.get("merged_at") or "")
     pr_number = source.get("number")
-    if (
-        not iso_date(merged)
-        or datetime.fromisoformat(merged)
-        > datetime.fromisoformat(closed)
-        or not isinstance(pr_number, int)
-        or pr_number <= 0
-        or not closing.search(str(source.get("body") or ""))
-    ):
+    if not iso_date(merged) or datetime.fromisoformat(merged) > datetime.fromisoformat(closed):
+        return None
+    valid_number = isinstance(pr_number, int) and pr_number > 0
+    if not valid_number or not closing.search(str(source.get("body") or "")):
         return None
     return {
         "number": pr_number,
@@ -1045,6 +1053,20 @@ def _verify_authored_activity(item: dict[str, Any]) -> None:
             _record_owner_activity(item, verified.when, verified.notes)
 
 
+def _authored_activity_dates(
+    item: dict[str, Any], raw: dict[str, Any], cutoff: datetime
+) -> datetime | None:
+    """Record verified creation and identify a newer, still-unverified thread update."""
+    created = _activity_timestamp(raw.get("created_at"))
+    item["updated_at"] = created.isoformat()
+    thread_updated = _activity_timestamp(raw.get("updated_at"))
+    if thread_updated < created:
+        raise RuntimeError("GitHub authored thread update predates creation")
+    if thread_updated > created and thread_updated >= cutoff:
+        return thread_updated
+    return None
+
+
 def _collect_authored_contributions(
     cutoff: datetime,
 ) -> tuple[dict[_Identity, dict[str, Any]], dict[_Identity, datetime]]:
@@ -1070,12 +1092,8 @@ def _collect_authored_contributions(
                 raise RuntimeError("GitHub authored searches repeated an identity across types")
             # Thread updates may belong to someone else. Authoring the thread
             # is verified owner activity; only verified owner collaboration can advance it.
-            created = _activity_timestamp(raw.get("created_at"))
-            item["updated_at"] = created.isoformat()
-            thread_updated = _activity_timestamp(raw.get("updated_at"))
-            if thread_updated < created:
-                raise RuntimeError("GitHub authored thread update predates creation")
-            if thread_updated > created and thread_updated >= cutoff:
+            thread_updated = _authored_activity_dates(item, raw, cutoff)
+            if thread_updated is not None:
                 possible_newer[item["key"]] = thread_updated
             authored[item["key"]] = item
     return authored, possible_newer

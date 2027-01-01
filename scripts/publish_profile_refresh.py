@@ -127,13 +127,10 @@ def pr_shape(pr):
         return False
     user = pr.get("user")
     login = user.get("login") if isinstance(user, dict) else None
-    require(
-        BRANCH_PATTERN.fullmatch(ref)
-        and isinstance(login, str) and login.lower() == OWNER.lower()
-        and (pr.get("body") or "").splitlines()[:1] == [MARKER]
-        and pr.get("title") == TITLE,
-        "Reserved refresh branch has unverified ownership; do not alter it",
-    )
+    message = "Reserved refresh branch has unverified ownership; do not alter it"
+    require(BRANCH_PATTERN.fullmatch(ref), message)
+    require(isinstance(login, str) and login.lower() == OWNER.lower(), message)
+    require((pr.get("body") or "").splitlines()[:1] == [MARKER] and pr.get("title") == TITLE, message)
     return True
 
 
@@ -142,12 +139,10 @@ def _initial_pr_inventory(pr, detail):
     count = detail.get("changed_files")
     require(type(count) is int and 0 <= count < PAGE_SIZE * MAX_PAGES, "Unknown PR file count")
     sha = (detail.get("head") or {}).get("sha")
-    require(
-        isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
-        and sha == (pr.get("head") or {}).get("sha")
-        and detail.get("state") == "open" and (detail.get("base") or {}).get("ref") == "main",
-        "PR changed during inventory inspection",
-    )
+    message = "PR changed during inventory inspection"
+    require(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha), message)
+    require(sha == (pr.get("head") or {}).get("sha"), message)
+    require(detail.get("state") == "open" and (detail.get("base") or {}).get("ref") == "main", message)
     return sha, count
 
 
@@ -176,14 +171,10 @@ def changed_pr_paths(pr):
     sha, count = _initial_pr_inventory(pr, detail)
     affected, seen_count = _inventory_file_paths(number)
     after = api(f"repos/{REPOSITORY}/pulls/{number}")
-    require(
-        seen_count == count
-        and after.get("state") == "open"
-        and (after.get("head") or {}).get("sha") == sha
-        and after.get("changed_files") == count
-        and (after.get("base") or {}).get("ref") == "main",
-        "PR changed during inspection; defer refresh",
-    )
+    message = "PR changed during inspection; defer refresh"
+    require(seen_count == count and after.get("changed_files") == count, message)
+    require(after.get("state") == "open" and (after.get("base") or {}).get("ref") == "main", message)
+    require((after.get("head") or {}).get("sha") == sha, message)
     return affected
 
 
@@ -197,11 +188,10 @@ def preflight(base):
     seen = set()
     for pr in paginated(f"repos/{REPOSITORY}/pulls?state=open&base=main"):
         number = pr.get("number")
-        require(
-            type(number) is int and number > 0 and number not in seen
-            and pr.get("state") == "open" and (pr.get("base") or {}).get("ref") == "main",
-            "Invalid open PR inventory",
-        )
+        message = "Invalid open PR inventory"
+        require(type(number) is int and number > 0, message)
+        require(number not in seen, message)
+        require(pr.get("state") == "open" and (pr.get("base") or {}).get("ref") == "main", message)
         seen.add(number)
         paths = changed_pr_paths(pr)
         if pr_shape(pr):

@@ -39,7 +39,7 @@ class SelectedWorkTests(unittest.TestCase):
         """Use the same credential-scoped, redirect-safe transport as the profile generator."""
         with mock.patch.object(MODULE, "request_bytes", return_value=b'{"id":100}') as fetch:
             self.assertEqual(MODULE.request_repo(100), {"id": 100})
-            fetch.assert_called_once_with("https://api.github.com/repositories/100", user_agent=MODULE.USER_AGENT)
+            fetch.assert_called_once_with("https://api.github.com/repositories/100", negotiation=MODULE.RequestHeaders(user_agent=MODULE.USER_AGENT))
         with (
             mock.patch.object(MODULE, "request_bytes") as fetch,
             self.assertRaises(ValueError),
