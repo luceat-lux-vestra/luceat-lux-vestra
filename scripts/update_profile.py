@@ -642,8 +642,8 @@ def _verified_fix_event(
     pr_number = source.get("number")
     if (
         not iso_date(merged)
-        or datetime.fromisoformat(merged.replace("Z", "+00:00"))
-        > datetime.fromisoformat(closed.replace("Z", "+00:00"))
+        or datetime.fromisoformat(merged)
+        > datetime.fromisoformat(closed)
         or not isinstance(pr_number, int)
         or pr_number <= 0
         or not closing.search(str(source.get("body") or ""))
