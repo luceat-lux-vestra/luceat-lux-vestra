@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from urllib.parse import urlencode
 from xml.parsers import expat
@@ -341,10 +341,15 @@ def _independent_periodic_change(prior, current):
         return True
     # Date/window movement with unchanged zero activity cannot qualify. Expiry
     # of a genuine nonzero day changes the rolling metric itself, not just the
-    # date. Changes confined to managed PR dates remain ambiguous.
+    # date. GitHub can date commit contributions by the commit timestamp's
+    # offset, while managed lifecycle evidence stores UTC dates. Calendar-only
+    # changes on the recorded day or either adjacent day remain ambiguous.
+    # Ordinals keep the bounded comparison valid even at date.min/date.max.
     old, new = dict(prior.days), dict(current.days)
-    ambiguous = set(prior.managed_days) | set(current.managed_days)
-    return any(old.get(day, 0) != new.get(day, 0) for day in (old.keys() | new.keys()) - ambiguous)
+    managed = set(prior.managed_days) | set(current.managed_days)
+    ambiguous = {date.fromisoformat(day).toordinal() + offset for day in managed for offset in (-1, 0, 1)}
+    return any(old.get(day, 0) != new.get(day, 0) and date.fromisoformat(day).toordinal() not in ambiguous
+               for day in old.keys() | new.keys())
 
 
 def publication_reason(base, paths, *, today=None):

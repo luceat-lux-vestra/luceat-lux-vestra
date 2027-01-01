@@ -821,6 +821,78 @@ class LocalGitTests(unittest.TestCase):
         self.write_snapshot(replace(own,public_prs=102,manual_profile_prs=5))
         self.assertEqual(refresh.publication_reason(base,refresh.changed_generated_files()),"independent periodic metrics change")
 
+    def test_weekly_managed_calendar_utc_offsets_do_not_qualify(self):
+        """UTC-adjacent calendar counts alone cannot start another managed refresh."""
+        end = self.today - timedelta(days=8)
+        start = end - timedelta(days=364)
+        old = replace(self.snapshot, start=start.isoformat(), end=end.isoformat(), contributions=0,
+                      days=tuple(((start+timedelta(days=i)).isoformat(), 0) for i in range(365)))
+        self.write_snapshot(old)
+        self.git("add", "assets")
+        stamp = end.isoformat()+"T12:00:00+00:00"
+        with patch.dict(os.environ, {"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}):
+            self.git("commit", "-qm", "older managed publication")
+        base = self.git("rev-parse", "HEAD").strip()
+        managed = self.today - timedelta(days=3)
+        cases = (("05:00:00+09:00", 1), ("18:00:00-07:00", -1))
+        for clock, shift in cases:
+            with self.subTest(offset=clock, shift=shift):
+                event = datetime.fromisoformat((managed+timedelta(days=shift)).isoformat()+"T"+clock)
+                self.assertEqual(event.astimezone(UTC).date(), managed)
+                self.assertEqual(event.date(), managed+timedelta(days=shift))
+                contribution_day = event.date().isoformat()
+                current = replace(self.snapshot, public_prs=101, managed_refreshes=1,
+                                  managed_days=(managed.isoformat(),), contributions=1,
+                                  days=tuple((day, int(day==contribution_day)) for day, _ in self.snapshot.days))
+                self.write_snapshot(current)
+                paths = refresh.changed_generated_files()
+                self.assertIn(SNAPSHOT_PATH, paths)
+                self.assertEqual(current.contributions, 1)  # published totals are not filtered
+                self.assertIsNone(refresh.publication_reason(base, paths))
+                # At an ambiguous date, an independently confirmed manual PR,
+                # outside PR or issue still qualifies; stars/repositories do too.
+                for field, value in (("manual_profile_prs", 5), ("outside_profile_prs", 97), ("public_issues", 51)):
+                    independent = replace(current, public_prs=102, **{field: value})
+                    self.write_snapshot(independent)
+                    self.assertEqual(refresh.publication_reason(base, refresh.changed_generated_files()),
+                                     "independent periodic metrics change")
+                self.write_snapshot(replace(current, stars=76))
+                self.assertEqual(refresh.publication_reason(base, refresh.changed_generated_files()),
+                                 "owned public repository/star change")
+                # The first non-ambiguous date in each direction still qualifies.
+                farther = (managed+timedelta(days=2*shift)).isoformat()
+                independent = replace(current, contributions=2,
+                                      days=tuple((day, n+int(day==farther)) for day, n in current.days))
+                self.write_snapshot(independent)
+                self.assertEqual(refresh.publication_reason(base, refresh.changed_generated_files()),
+                                 "independent periodic metrics change")
+
+    def test_prior_managed_adjacent_expiry_remains_ambiguous(self):
+        """Compare the union of prior/current lifecycle history, including nonzero expiry."""
+        managed = date.fromisoformat(self.snapshot.start)
+        expired = managed - timedelta(days=1)
+        old = replace(self.snapshot, start=expired.isoformat(),
+                      end=(self.today-timedelta(days=1)).isoformat(),
+                      managed_refreshes=1, managed_days=(managed.isoformat(),),
+                      contributions=1, days=((expired.isoformat(),1),)+
+                      tuple((day, 0) for day, _ in self.snapshot.days[:-1])).validated()
+        current = replace(self.snapshot, contributions=0, managed_refreshes=1,
+                          managed_days=(managed.isoformat(),),
+                          days=tuple((day, 0) for day, _ in self.snapshot.days)).validated()
+        self.assertFalse(refresh._independent_periodic_change(old, current))
+        # The predicate also includes earlier evidence, not just the new dates.
+        self.assertFalse(refresh._independent_periodic_change(
+            old, replace(current, managed_refreshes=0, managed_days=())))
+        # Ordinal comparisons must not overflow on valid extreme calendar boundaries.
+        ranges = ((date.min, date.min+timedelta(days=364)), (date.max-timedelta(days=364), date.max))
+        for start, end in ranges:
+            with self.subTest(start=start, end=end):
+                boundary = start if start == date.min else end
+                stable = replace(current, start=start.isoformat(), end=end.isoformat(),
+                                 days=tuple(((start+timedelta(days=i)).isoformat(),0) for i in range(365)),
+                                 managed_days=(boundary.isoformat(),)).validated()
+                self.assertFalse(refresh._independent_periodic_change(stable, stable))
+
     def test_periodic_only_independent_activity_and_no_timestamp_churn(self):
         day = self.today.isoformat()
         own = replace(self.snapshot, public_prs=101, managed_refreshes=1, managed_days=(day,), contributions=2,
@@ -832,7 +904,7 @@ class LocalGitTests(unittest.TestCase):
         self.assertTrue(refresh._independent_periodic_change(self.snapshot, replace(own, public_prs=102, manual_profile_prs=5)))
         self.assertTrue(refresh._independent_periodic_change(self.snapshot, replace(own, public_prs=102, outside_profile_prs=97)))
         self.assertTrue(refresh._independent_periodic_change(self.snapshot, replace(own, public_issues=51)))
-        day2 = (self.today-timedelta(days=1)).isoformat()
+        day2 = (self.today-timedelta(days=2)).isoformat()
         real = replace(own, contributions=3, days=tuple((d,n+(d==day2)) for d,n in own.days))
         self.assertTrue(refresh._independent_periodic_change(self.snapshot, real))
         shifted = replace(self.snapshot, start=(date.fromisoformat(self.snapshot.start)+timedelta(days=1)).isoformat(),
