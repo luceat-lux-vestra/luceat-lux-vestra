@@ -6,21 +6,21 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlencode
 from xml.parsers import expat
 
 if __package__:
-    from .update_profile import TOKEN as NATIVE_API_TOKEN
-    from .update_profile import github_json, metric_asset_contents
     from .github_metrics_snapshot import SNAPSHOT_PATH, load_snapshot
     from .render_github_overview import overview_svg
+    from .update_profile import TOKEN as NATIVE_API_TOKEN
+    from .update_profile import github_json, metric_asset_contents
 else:
-    from update_profile import TOKEN as NATIVE_API_TOKEN
-    from update_profile import github_json, metric_asset_contents
     from github_metrics_snapshot import SNAPSHOT_PATH, load_snapshot
     from render_github_overview import overview_svg
+    from update_profile import TOKEN as NATIVE_API_TOKEN
+    from update_profile import github_json, metric_asset_contents
 
 REPOSITORY = "luceat-lux-vestra/luceat-lux-vestra"
 OWNER = REPOSITORY.split("/", 1)[0]
@@ -323,7 +323,7 @@ def _published_snapshot_day(base):
     except ValueError as exc:
         raise RuntimeError("Missing verified snapshot publication date") from exc
     require(published.tzinfo is not None, "Snapshot publication date lacks timezone")
-    return published.astimezone(timezone.utc).date()
+    return published.astimezone(UTC).date()
 
 
 def _independent_periodic_change(prior, current):
@@ -350,7 +350,7 @@ def publication_reason(base, paths, *, today=None):
     """Requalify actual content in both steps; only genuine stats-only changes may publish."""
     require(paths and set(paths) <= GENERATED, "Invalid generated publication paths")
     prior, current = _validated_snapshot(base), _validated_snapshot()
-    today = today or datetime.now(timezone.utc).date()
+    today = today or datetime.now(UTC).date()
     require(current.end == today.isoformat() and current.end >= prior.end,
             "Prepared metrics snapshot date is stale or future")
     require(current.managed_refreshes is not None, "Prepared metrics lack managed refresh evidence")

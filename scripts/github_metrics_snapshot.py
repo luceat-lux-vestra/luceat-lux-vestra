@@ -53,11 +53,11 @@ class MetricsSnapshot:
         total, raw_days, start, end = calendar
         managed_count, managed_days, manual_profile_prs = managed
         if not isinstance(raw_days, list):
-            raise RuntimeError("Invalid GitHub contribution calendar")
+            raise TypeError("Invalid GitHub contribution calendar")
         seen: dict[str, int] = {}
         for row in raw_days:
             if not isinstance(row, dict):
-                raise RuntimeError("Invalid GitHub contribution day")
+                raise TypeError("Invalid GitHub contribution day")
             day = exact_date(row.get("date")).isoformat()
             if day in seen:
                 raise RuntimeError("Duplicate GitHub contribution day")
@@ -66,9 +66,8 @@ class MetricsSnapshot:
                    tuple(sorted(seen.items())), managed_count, tuple(sorted(managed_days)),
                    outside_profile_prs, manual_profile_prs).validated()
 
-    def validated(self) -> MetricsSnapshot:
-        for value in (self.repos, self.stars, self.public_prs, self.public_issues, self.contributions):
-            count(value)
+    def _validate_calendar(self) -> None:
+        """Require the complete rolling window and consistent total."""
         start, end = exact_date(self.start), exact_date(self.end)
         if (end - start).days != DAYS - 1:
             raise RuntimeError("GitHub contribution calendar must span exactly 365 UTC dates")
@@ -77,6 +76,10 @@ class MetricsSnapshot:
             raise RuntimeError("Incomplete or noncanonical GitHub contribution calendar")
         if sum(count(n) for _, n in self.days) != self.contributions:
             raise RuntimeError("GitHub contribution total contradicts the calendar")
+
+    def _validate_refresh_evidence(self) -> None:
+        """Require coherent automation history and independent PR evidence."""
+        end = exact_date(self.end)
         if tuple(sorted(set(self.managed_days))) != self.managed_days:
             raise RuntimeError("Ambiguous managed refresh activity dates")
         if any(exact_date(day) > end for day in self.managed_days):
@@ -84,11 +87,18 @@ class MetricsSnapshot:
         if self.managed_refreshes is None:
             if self.managed_days or self.outside_profile_prs is not None or self.manual_profile_prs is not None:
                 raise RuntimeError("Unknown historical refresh evidence cannot assert independent counts or dates")
-        else:
-            if count(self.managed_refreshes) > self.public_prs or len(self.managed_days) > 2 * self.managed_refreshes:
-                raise RuntimeError("Managed refresh evidence contradicts the public PR count")
-            count(self.outside_profile_prs)
-            count(self.manual_profile_prs)
+            return
+        if count(self.managed_refreshes) > self.public_prs or len(self.managed_days) > 2 * self.managed_refreshes:
+            raise RuntimeError("Managed refresh evidence contradicts the public PR count")
+        count(self.outside_profile_prs)
+        count(self.manual_profile_prs)
+
+    def validated(self) -> MetricsSnapshot:
+        """Validate displayed counts, calendar, and separate publication evidence."""
+        for value in (self.repos, self.stars, self.public_prs, self.public_issues, self.contributions):
+            count(value)
+        self._validate_calendar()
+        self._validate_refresh_evidence()
         return self
 
     def labels(self) -> list[tuple[str, str]]:
@@ -138,7 +148,7 @@ def load_snapshot(data: bytes) -> MetricsSnapshot:
                                    raw["contributions"], raw["start"], raw["end"], tuple(raw["days"].items()),
                                    raw["managed_refreshes"], tuple(raw["managed_days"]), raw["outside_profile_prs"],
                                    raw["manual_profile_prs"]).validated()
-    except (ValueError, UnicodeError, TypeError) as exc:
+    except (ValueError, TypeError) as exc:
         raise RuntimeError("Invalid GitHub metrics snapshot") from exc
     if snapshot.canonical_bytes() != data:
         raise RuntimeError("Noncanonical GitHub metrics snapshot bytes")

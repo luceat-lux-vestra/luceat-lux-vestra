@@ -6,12 +6,12 @@ import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch, sentinel
 
 from scripts import publish_profile_refresh as refresh
-from scripts.github_metrics_snapshot import MetricsSnapshot, SNAPSHOT_PATH
+from scripts.github_metrics_snapshot import SNAPSHOT_PATH, MetricsSnapshot
 
 SHA = "a" * 40
 OTHER = "b" * 40
@@ -427,7 +427,7 @@ class LocalGitTests(unittest.TestCase):
         )
         Path("README.md").write_text(self.readme)
         Path("assets").mkdir()
-        self.today = datetime.now(timezone.utc).date()
+        self.today = datetime.now(UTC).date()
         start = self.today - timedelta(days=364)
         days = tuple(((start + timedelta(days=i)).isoformat(), 1 if i == 10 else 0) for i in range(365))
         self.snapshot = MetricsSnapshot(20, 74, 100, 50, 1, start.isoformat(), self.today.isoformat(), days, 0, (), 96, 4)

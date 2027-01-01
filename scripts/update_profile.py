@@ -1187,34 +1187,58 @@ def external_contributions(
     return lines
 
 
+def _public_repo_name(row: dict[str, Any]) -> str:
+    """Bind the canonical repository name to the verified public owner's identity."""
+    full_name, owner = row.get("full_name"), row.get("owner")
+    if not isinstance(owner, dict) or not isinstance(owner.get("login"), str) or owner["login"].lower() != USER.lower():
+        raise RuntimeError("Unverified public repository owner")
+    if not isinstance(full_name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full_name):
+        raise RuntimeError("Unverified public repository name")
+    name = full_name.lower()
+    if not name.startswith(USER.lower() + "/"):
+        raise RuntimeError("Unverified public repository identity")
+    return name
+
+
+def _public_repo_metric(row: Any) -> tuple[int, str, bool, int]:
+    """Read one qualified public repository record without coercing provider fields."""
+    if not isinstance(row, dict):
+        raise TypeError("Invalid public repository inventory row")
+    identity = row.get("id")
+    if type(identity) is not int or identity <= 0:
+        raise RuntimeError("Unverified public repository ID")
+    if row.get("private") is not False or type(row.get("fork")) is not bool:
+        raise RuntimeError("Unverified public repository visibility")
+    return identity, _public_repo_name(row), row["fork"], count(row.get("stargazers_count"))
+
+
+def _register_repo_identity(identity: int, name: str, seen_ids: set[int], seen_names: set[str]) -> None:
+    """Reject duplicates and track complete inventory coverage across pages."""
+    if identity in seen_ids or name in seen_names:
+        raise RuntimeError("Duplicate public repository identity")
+    seen_ids.add(identity)
+    seen_names.add(name)
+
+
 def owned_public_repo_stats() -> tuple[int, int]:
     """Count unique owned non-fork public repositories, including archived ones."""
     repo_count = stars = 0
     seen_ids, seen_names = set(), set()
+    profile_name = f"{USER.lower()}/{USER.lower()}"
     for page in range(1, 31):
         rows = github_json(f"/users/{USER}/repos", {"type": "owner", "sort": "full_name", "per_page": 100, "page": page})
         if not isinstance(rows, list) or len(rows) > 100:
             raise RuntimeError("Invalid public repository inventory page")
         for row in rows:
-            if not isinstance(row, dict):
-                raise RuntimeError("Invalid public repository inventory row")
-            identity, full_name, owner = row.get("id"), row.get("full_name"), row.get("owner")
-            name = full_name.lower() if isinstance(full_name, str) else ""
-            if (type(identity) is not int or identity <= 0 or identity in seen_ids or not isinstance(owner, dict)
-                    or not isinstance(owner.get("login"), str) or owner["login"].lower() != USER.lower()
-                    or not name.startswith(USER.lower() + "/") or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full_name or "")
-                    or name in seen_names or row.get("private") is not False or type(row.get("fork")) is not bool):
-                raise RuntimeError("Unverified public repository identity or visibility")
-            seen_ids.add(identity)
-            seen_names.add(name)
-            value = count(row.get("stargazers_count"))
-            if name == f"{USER.lower()}/{USER.lower()}" and row["fork"]:
+            identity, name, fork, value = _public_repo_metric(row)
+            _register_repo_identity(identity, name, seen_ids, seen_names)
+            if name == profile_name and fork:
                 raise RuntimeError("Own profile repository identity cannot be a fork")
-            if not row["fork"]:
+            if not fork:
                 repo_count += 1
                 stars += value
         if len(rows) < 100:
-            if f"{USER.lower()}/{USER.lower()}" not in seen_names:
+            if profile_name not in seen_names:
                 raise RuntimeError("Public repository inventory lacks its own profile repository")
             return repo_count, stars
     raise RuntimeError("Public repository inventory pagination limit reached")
@@ -1228,6 +1252,48 @@ def _refresh_date(value: Any) -> str:
         return datetime.fromisoformat(value).date().isoformat()
     except ValueError as exc:
         raise RuntimeError("Invalid managed refresh activity timestamp") from exc
+
+
+def _profile_pr_identity(row: Any) -> tuple[int, str, bool]:
+    """Read the exact PR number, branch and author from a profile history row."""
+    if not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] <= 0:
+        raise RuntimeError("Invalid profile PR history row")
+    head = row.get("head")
+    ref = head.get("ref") if isinstance(head, dict) else None
+    if not isinstance(ref, str):
+        raise TypeError("Unknown profile PR branch identity")
+    actor = row.get("user")
+    if not isinstance(actor, dict) or not isinstance(actor.get("login"), str) or not actor["login"]:
+        raise RuntimeError("Unknown profile PR author identity")
+    return row["number"], ref, actor["login"].lower() == USER.lower()
+
+
+def _same_managed_origin(row: dict[str, Any], ref: str, repository: str) -> bool:
+    """Only same-repository reserved branches can be automation, never a confirmed fork."""
+    if not ref.startswith("automation/profile-refresh-"):
+        return False
+    origin = row["head"].get("repo")
+    origin_name = origin.get("full_name") if isinstance(origin, dict) else None
+    if not isinstance(origin_name, str):
+        raise TypeError("Unknown managed refresh repository identity")
+    return origin_name.lower() == repository.lower()
+
+
+def _managed_refresh_dates(row: dict[str, Any], ref: str, authored: bool) -> tuple[str, ...]:
+    """Prove the reserved automation identity and creation/merge lifecycle dates."""
+    body = row.get("body")
+    if (not re.fullmatch(r"automation/profile-refresh-[1-9][0-9]*-[1-9][0-9]*", ref)
+            or not authored or row.get("title") != "chore: refresh profile activity"
+            or not isinstance(body, str) or body.splitlines().count("<!-- managed-profile-refresh:v1 -->") != 1
+            or "merged_at" not in row):
+        raise RuntimeError("Unverified historical managed refresh identity")
+    created = _refresh_date(row.get("created_at"))
+    if row["merged_at"] is None:
+        return (created,)
+    merged = _refresh_date(row["merged_at"])
+    if row["merged_at"] < row["created_at"]:
+        raise RuntimeError("Managed refresh merged before creation")
+    return created, merged
 
 
 def managed_refresh_evidence() -> tuple[int, tuple[str, ...], int]:
@@ -1247,41 +1313,15 @@ def managed_refresh_evidence() -> tuple[int, tuple[str, ...], int]:
         if not isinstance(rows, list) or len(rows) > 100:
             raise RuntimeError("Invalid profile PR history page")
         for row in rows:
-            if not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] <= 0 or row["number"] in seen:
-                raise RuntimeError("Invalid or duplicate profile PR history row")
-            seen.add(row["number"])
-            head = row.get("head")
-            ref = head.get("ref") if isinstance(head, dict) else None
-            if not isinstance(ref, str):
-                raise RuntimeError("Unknown profile PR branch identity")
-            actor = row.get("user")
-            if not isinstance(actor, dict) or not isinstance(actor.get("login"), str) or not actor["login"]:
-                raise RuntimeError("Unknown profile PR author identity")
-            authored = actor["login"].lower() == USER.lower()
-            if not ref.startswith("automation/profile-refresh-"):
+            number, ref, authored = _profile_pr_identity(row)
+            if number in seen:
+                raise RuntimeError("Duplicate profile PR history row")
+            seen.add(number)
+            if _same_managed_origin(row, ref, repository):
+                dates.update(_managed_refresh_dates(row, ref, authored))
+                managed += 1
+            else:
                 manual += int(authored)
-                continue
-            origin = head.get("repo")
-            origin_name = origin.get("full_name") if isinstance(origin, dict) else None
-            if not isinstance(origin_name, str):
-                raise RuntimeError("Unknown managed refresh repository identity")
-            if origin_name.lower() != repository.lower():
-                manual += int(authored)
-                continue  # confirmed fork, not our automation
-            body = row.get("body")
-            if (not re.fullmatch(r"automation/profile-refresh-[1-9][0-9]*-[1-9][0-9]*", ref)
-                    or not authored or row.get("title") != "chore: refresh profile activity"
-                    or not isinstance(body, str) or body.splitlines().count("<!-- managed-profile-refresh:v1 -->") != 1
-                    or "merged_at" not in row):
-                raise RuntimeError("Unverified historical managed refresh identity")
-            created = _refresh_date(row.get("created_at"))
-            dates.add(created)
-            if row.get("merged_at") is not None:
-                merged = _refresh_date(row["merged_at"])
-                if row["merged_at"] < row["created_at"]:
-                    raise RuntimeError("Managed refresh merged before creation")
-                dates.add(merged)
-            managed += 1
         if len(rows) < 100:
             if not seen:
                 raise RuntimeError("Profile PR history unexpectedly empty")

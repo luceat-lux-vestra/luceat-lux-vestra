@@ -1,5 +1,4 @@
 """Qualify one coherent public metric snapshot and independent refresh evidence."""
-import json
 import tempfile
 import unittest
 from dataclasses import replace
@@ -7,13 +6,14 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts import update_profile, render_github_overview
+from scripts import render_github_overview, update_profile
 from scripts.github_metrics_snapshot import MetricsSnapshot, load_snapshot
 from scripts.publish_profile_refresh import _snapshot_files
 
 
 class SnapshotTests(unittest.TestCase):
-    def fixture(self):
+    @staticmethod
+    def fixture():
         start = date(2025, 12, 26)
         days = [{"date": (start+timedelta(days=i)).isoformat(), "contributionCount": 1 if i==10 else 0} for i in range(365)]
         calendar = (1, days, days[0]["date"], days[-1]["date"])
@@ -56,6 +56,13 @@ class SnapshotTests(unittest.TestCase):
             with self.subTest(value=value),self.assertRaises(RuntimeError):
                 MetricsSnapshot.from_provider(20,value,100,50,calendar,(1,(end,),3),96)
 
+    def test_invalid_provider_calendar_shapes_fail_before_render(self):
+        calendar,_ = self.fixture()
+        total,days,start,end = calendar
+        for malformed in ((total,None,start,end),(total,["not a calendar row"]+days[1:],start,end)):
+            with self.subTest(malformed=malformed[1]), self.assertRaises(TypeError):
+                MetricsSnapshot.from_provider(20,74,100,50,malformed,(1,(end,),3),96)
+
     def test_snapshot_canonical_bytes_and_managed_history_fail_closed(self):
         _,snapshot=self.fixture(); raw=snapshot.canonical_bytes()
         self.assertEqual(load_snapshot(raw),snapshot)
@@ -69,7 +76,8 @@ class SnapshotTests(unittest.TestCase):
 
 
 class ProviderEvidenceTests(unittest.TestCase):
-    def repo(self, n, stars, *, fork=False, private=False, archived=False):
+    @staticmethod
+    def repo(n, stars, *, fork=False, private=False, archived=False):
         return {"id":n,"full_name":f"{update_profile.USER}/r{n}","owner":{"login":update_profile.USER},
                 "stargazers_count":stars,"fork":fork,"private":private,"archived":archived}
 
@@ -91,12 +99,20 @@ class ProviderEvidenceTests(unittest.TestCase):
             with patch.object(update_profile,"github_json",return_value=rows),self.assertRaises(RuntimeError):
                 update_profile.owned_public_repo_stats()
 
-    def pull(self,n,ref,*,managed=False,origin=None,body=None,merged=None):
+    @staticmethod
+    def pull(n,ref,*,managed=False,origin=None,body=None,merged=None):
         user=update_profile.USER
         return {"number":n,"head":{"ref":ref,"repo":{"full_name":origin or f"{user}/{user}"}},
                 "user":{"login":user},"title":"chore: refresh profile activity" if managed else "Manual profile work",
                 "body":body if body is not None else ("## Wrapped by reviewer\n<!-- managed-profile-refresh:v1 -->\nreview" if managed else "human"),
                 "created_at":"2026-12-25T00:01:00Z","merged_at":merged}
+
+    def test_malformed_provider_rows_fail_closed(self):
+        with patch.object(update_profile,"github_json",return_value=[None]), self.assertRaises(TypeError):
+            update_profile.owned_public_repo_stats()
+        malformed={**self.pull(1,"fix/profile"),"head":{"ref":None}}
+        with patch.object(update_profile,"github_json",return_value=[malformed]), self.assertRaises(TypeError):
+            update_profile.managed_refresh_evidence()
 
     def test_managed_history_exact_identity_including_wrapped_marker_and_manual_profile_pr(self):
         manual=self.pull(1,"fix/profile")
@@ -124,10 +140,12 @@ class ProviderEvidenceTests(unittest.TestCase):
         auto=self.pull(2,"automation/profile-refresh-41-1",managed=True)
         for row in ({**auto,"body":"unverified"},{**auto,"body":"<!-- managed-profile-refresh:v1 -->\n<!-- managed-profile-refresh:v1 -->"},
                     {**auto,"created_at":"2026-02-30T00:00:00Z"},{**auto,"merged_at":"2026-12-24T01:00:00Z"},
-                    {k:v for k,v in auto.items() if k != "merged_at"},
-                    {**auto,"head":{"ref":"automation/profile-refresh-41-1","repo":None}}):
+                    {k:v for k,v in auto.items() if k != "merged_at"}):
             with self.subTest(row=row),patch.object(update_profile,"github_json",return_value=[row]),self.assertRaises(RuntimeError):
                 update_profile.managed_refresh_evidence()
+        malformed={**auto,"head":{"ref":"automation/profile-refresh-41-1","repo":None}}
+        with patch.object(update_profile,"github_json",return_value=[malformed]),self.assertRaises(TypeError):
+            update_profile.managed_refresh_evidence()
         with patch.object(update_profile,"github_json",return_value=[auto,auto]),self.assertRaises(RuntimeError):
             update_profile.managed_refresh_evidence()
 

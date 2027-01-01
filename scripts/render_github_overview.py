@@ -5,11 +5,11 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 
 if __package__:
-    from .update_profile import ASSETS_DIR, write_text, xml_escape
     from .github_metrics_snapshot import MetricsSnapshot, load_snapshot
+    from .update_profile import ASSETS_DIR, write_text, xml_escape
 else:
-    from update_profile import ASSETS_DIR, write_text, xml_escape
     from github_metrics_snapshot import MetricsSnapshot, load_snapshot
+    from update_profile import ASSETS_DIR, write_text, xml_escape
 
 
 WIDTH = 880
