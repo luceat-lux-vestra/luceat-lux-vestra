@@ -173,13 +173,14 @@ A living knowledge base of backend engineering, software architecture, distribut
 
 ### Notable Upstream Reports
 
-Automatically selected from public upstream issues and pull requests: up to one recent verified upstream fix and three evidence-rich reports based on reproducibility, technical analysis, and empirical evidence; not manually pinned.
+Automatically selected from public upstream issues and pull requests: up to one verified GitHub upstream fix, three evidence-rich GitHub reports, and one evidence-rich public JetBrains YouTrack report. Selection is based on reproducibility, technical analysis, and empirical evidence, not manually pinned issues.
 
 <!-- OSS-NOTABLE:START -->
 - **Issue · Upstream fix** · [HotswapProjects/HotswapAgent#443: Not reloading i18n message bundles and mybatis xml mappers.](https://github.com/HotswapProjects/HotswapAgent/issues/443) — reported 2022-10-08 · [Fix PR #788](https://github.com/HotswapProjects/HotswapAgent/pull/788) merged 2026-12-03
 - **Issue** · [JetBrains/jcef#47: \[remote\] RemoteClient.dispose() skips process-global MessageRouter config cleanup](https://github.com/JetBrains/jcef/issues/47) — 2026-10-22
 - **Issue** · [zed-industries/zed#61865: Document highlights query only the first capable language server, so a secondary server's highlights never appear](https://github.com/zed-industries/zed/issues/61865) — 2026-07-29
 - **Issue** · [zed-industries/zed#61863: Inlay hint label parts drop the LSP command field, so hint-embedded actions can never be invoked](https://github.com/zed-industries/zed/issues/61863) — 2026-07-29
+- **Issue · YouTrack · Open** · [JetBrains IJPL-266166: Temporarily disabling folding does not immediately recalculate soft wraps for formerly hidden lines](https://youtrack.jetbrains.com/issue/IJPL-266166) — 2026-12-27
 <!-- OSS-NOTABLE:END -->
 
 ### Recent Contributions

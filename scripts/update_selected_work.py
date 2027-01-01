@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Keep Selected Work repository links current by verifying stable GitHub repository IDs."""
 from __future__ import annotations
 
 import json
@@ -6,12 +7,15 @@ import os
 import re
 import sys
 import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+if __package__:
+    from .update_profile import RequestHeaders, request_bytes
+else:
+    from update_profile import RequestHeaders, request_bytes
+
 USER = os.environ.get("GITHUB_USER", "luceat-lux-vestra")
-TOKEN = os.environ.get("GITHUB_TOKEN", "")
 README_PATH = Path(os.environ.get("README_PATH", "README.md"))
 STRICT_UPSTREAM = os.environ.get("STRICT_UPSTREAM", "") == "1"
 GITHUB_API = "https://api.github.com"
@@ -37,21 +41,12 @@ class TemporaryGitHubError(RuntimeError):
 
 
 def request_repo(repo_id: int) -> dict[str, Any]:
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    if TOKEN:
-        headers["Authorization"] = f"Bearer {TOKEN}"
-    request = urllib.request.Request(
-        f"{GITHUB_API}/repositories/{repo_id}",
-        headers=headers,
-        method="GET",
-    )
+    """Fetch metadata for a numeric GitHub repository ID and classify temporary upstream failures."""
+    if type(repo_id) is not int or repo_id <= 0:
+        raise ValueError("Repository ID must be a positive integer")
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return json.loads(response.read().decode("utf-8"))
+        data = request_bytes(f"{GITHUB_API}/repositories/{repo_id}", negotiation=RequestHeaders(user_agent=USER_AGENT))
+        return json.loads(data.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code in {403, 429} or exc.code >= 500:
             raise TemporaryGitHubError(
@@ -65,6 +60,7 @@ def request_repo(repo_id: int) -> dict[str, Any]:
 
 
 def resolve_repo_url(repo_id: int) -> str:
+    """Resolve a repository ID only to a public repository owned by the configured account."""
     repo = request_repo(repo_id)
     owner = (repo.get("owner") or {}).get("login", "")
     if owner.lower() != USER.lower():
@@ -80,6 +76,7 @@ def resolve_repo_url(repo_id: int) -> str:
 
 
 def selected_work_bounds(readme: str) -> tuple[int, int]:
+    """Find the unique managed Selected Work region and reject ambiguous markers."""
     if readme.count(START_MARKER) != 1 or readme.count(END_MARKER) != 1:
         raise RuntimeError("README must contain exactly one selected-work marker pair")
     start = readme.index(START_MARKER) + len(START_MARKER)
@@ -88,6 +85,7 @@ def selected_work_bounds(readme: str) -> tuple[int, int]:
 
 
 def collect_repo_ids(block: str) -> list[int]:
+    """Require exactly one distinct repository ID for every managed GitHub heading."""
     matches = list(REPO_LINK_PATTERN.finditer(block))
     heading_count = len(SELECTED_HEADING_PATTERN.findall(block))
     if not matches or len(matches) != heading_count:
@@ -104,7 +102,9 @@ def rewrite_repo_links(
     block: str,
     resolved_urls: dict[int, str],
 ) -> str:
+    """Replace only the URL of each managed heading, retaining its text and marker."""
     def replace(match: re.Match[str]) -> str:
+        """Resolve the matched heading’s stable repository ID or fail if its verified URL is missing."""
         repo_id = int(match.group("repo_id"))
         try:
             url = resolved_urls[repo_id]
@@ -119,6 +119,7 @@ def update_selected_work(
     readme: str,
     resolver: Callable[[int], str] | None = None,
 ) -> str:
+    """Resolve all managed repository IDs before replacing any Selected Work links."""
     if resolver is None:
         resolver = resolve_repo_url
     start, end = selected_work_bounds(readme)
@@ -130,6 +131,7 @@ def update_selected_work(
 
 
 def main() -> int:
+    """Refresh the README links or preserve the previous snapshot on a temporary upstream failure."""
     readme = README_PATH.read_text(encoding="utf-8")
     try:
         updated = update_selected_work(readme)

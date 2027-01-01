@@ -1,3 +1,4 @@
+"""Verify canonical Ghost locale selection and the newest-publications limit."""
 import base64
 import json
 import unittest
@@ -7,7 +8,9 @@ import scripts.update_profile as update_profile
 
 
 class PublicationsLocaleSelectionTest(unittest.TestCase):
+    """Exercise the public manifest and RSS projection contract."""
     def test_article_locale_slugs_reads_canonical_article_manifests(self):
+        """Canonical Article manifests determine managed slug and locale associations."""
         manifest = {
             "variants": [
                 {"locale": "ko-KR", "slug": "managed-post"},
@@ -17,6 +20,7 @@ class PublicationsLocaleSelectionTest(unittest.TestCase):
         encoded = base64.b64encode(json.dumps(manifest).encode("utf-8")).decode("ascii")
 
         def fake_public_github_json(path, params=None):
+            """Return only the expected public manifest listing and encoded manifest."""
             self.assertEqual(params, {"ref": "main"})
             if path.endswith("/contents/posts"):
                 return [{"type": "dir", "name": "managed-post"}]
@@ -31,6 +35,7 @@ class PublicationsLocaleSelectionTest(unittest.TestCase):
             )
 
     def test_latest_writing_uses_managed_locale_not_title_language(self):
+        """Use managed locale evidence before title-language heuristics for legacy entries."""
         rss = """<?xml version="1.0" encoding="UTF-8"?>
 <rss><channel>
   <item>
@@ -76,6 +81,7 @@ class PublicationsLocaleSelectionTest(unittest.TestCase):
         self.assertNotIn("레거시", "\n".join(lines))
 
     def test_latest_writing_limits_display_to_five_newest_entries(self):
+        """The visible writing list contains only the five newest eligible English entries."""
         rss_items = []
         locale_by_slug = {}
         for day in range(1, 7):

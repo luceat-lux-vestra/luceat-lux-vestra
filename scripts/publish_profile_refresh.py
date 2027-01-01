@@ -3,15 +3,23 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import urlencode
+from xml.parsers import expat
+
+if __package__:
+    from .update_profile import TOKEN as NATIVE_API_TOKEN
+    from .update_profile import github_json
+else:
+    from update_profile import TOKEN as NATIVE_API_TOKEN
+    from update_profile import github_json
 
 REPOSITORY = "luceat-lux-vestra/luceat-lux-vestra"
 OWNER = REPOSITORY.split("/", 1)[0]
-PAT_SECRET = "PROFILE_REFRESH_PR_TOKEN"
+PAT_ENVIRONMENT_KEY = "PROFILE_REFRESH_PR_TOKEN"
 PREPARED_DIGEST = "PROFILE_REFRESH_PREPARED_DIGEST"
 BASE_REF = "refs/heads/main"
 BRANCH_PREFIX = "automation/profile-refresh-"
@@ -36,21 +44,49 @@ MAX_PAGES = 30  # GitHub's pull-request files endpoint returns at most 3000.
 
 
 def require(condition, message):
+    """Abort the refresh when an expected safety invariant is false."""
     if not condition:
         raise RuntimeError(message)
 
 
+def executable_path(name):
+    """Accept only the workflow's host Git, GitHub CLI or running Python interpreter."""
+    require(name in ("git", "gh", sys.executable), "Unexpected workflow executable")
+    path = shutil.which(name)
+    require(path is not None and Path(path).is_absolute(), f"Missing absolute executable path: {name}")
+    if name != sys.executable:
+        require(not Path(path).resolve().is_relative_to(Path.cwd().resolve()), "Executable resolved inside checkout")
+    return path
+
+
 def git(*args):
-    return subprocess.check_output(["git", *args])
+    """Run only read-only Git operations and return stdout for exact comparison."""
+    require(args and args[0] in ("status", "diff", "show", "rev-parse"), "Unexpected Git read operation")
+    return subprocess.check_output([executable_path("git"), *args], shell=False)
 
 
 def run(*args):
-    subprocess.run(args, check=True)
+    """Run only fixed generators and approved Git publication subcommands without a shell."""
+    require(args, "Missing workflow command")
+    if args[0] == sys.executable:
+        require(args[1:] in (
+            ("scripts/update_selected_work.py",), ("scripts/update_profile.py",),
+            ("scripts/render_github_overview.py",),
+        ), "Unexpected profile generator")
+    else:
+        require(args[0] == "git" and len(args) > 1 and args[1] in ("switch", "add", "diff", "-c", "push"),
+                "Unexpected Git publication operation")
+    subprocess.run((executable_path(args[0]), *args[1:]), check=True, shell=False)
 
 
-def api(path, *args):
-    result = subprocess.check_output(["gh", "api", path, *args])
-    return json.loads(result)
+def api(path):
+    """Use the native token and bounded GitHub HTTPS transport for the fixed repository inventory."""
+    require(re.fullmatch(
+        rf"repos/{re.escape(REPOSITORY)}/(?:git/ref/heads/main|pulls(?:/[1-9][0-9]*(?:/files)?)?)(?:\?[A-Za-z0-9_&=%+.-]+)?",
+        path,
+    ), "Unexpected GitHub inventory path")
+    require(NATIVE_API_TOKEN, "Native GitHub inventory token required")
+    return github_json("/" + path)
 
 
 def paginated(path):
@@ -66,6 +102,7 @@ def paginated(path):
 
 
 def current_main():
+    """Read and validate the current main branch commit identity."""
     result = api(f"repos/{REPOSITORY}/git/ref/heads/main")
     require(result.get("ref") == BASE_REF, "Invalid main ref response")
     sha = result.get("object", {}).get("sha")
@@ -90,30 +127,28 @@ def pr_shape(pr):
         return False
     user = pr.get("user")
     login = user.get("login") if isinstance(user, dict) else None
-    require(
-        BRANCH_PATTERN.fullmatch(ref)
-        and isinstance(login, str) and login.lower() == OWNER.lower()
-        and (pr.get("body") or "").splitlines()[:1] == [MARKER]
-        and pr.get("title") == TITLE,
-        "Reserved refresh branch has unverified ownership; do not alter it",
-    )
+    message = "Reserved refresh branch has unverified ownership; do not alter it"
+    require(BRANCH_PATTERN.fullmatch(ref), message)
+    require(isinstance(login, str) and login.lower() == OWNER.lower(), message)
+    require((pr.get("body") or "").splitlines()[:1] == [MARKER] and pr.get("title") == TITLE, message)
     return True
 
 
-def changed_pr_paths(pr):
-    number = pr["number"]
-    # Inspect all changed names, including rename sources, before any write.
-    seen = set()
-    detail = api(f"repos/{REPOSITORY}/pulls/{number}")
+def _initial_pr_inventory(pr, detail):
+    """Bind the initial open-main PR detail to the inventory head and known file count."""
     count = detail.get("changed_files")
     require(type(count) is int and 0 <= count < PAGE_SIZE * MAX_PAGES, "Unknown PR file count")
     sha = (detail.get("head") or {}).get("sha")
-    require(
-        isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
-        and sha == (pr.get("head") or {}).get("sha")
-        and detail.get("state") == "open" and (detail.get("base") or {}).get("ref") == "main",
-        "PR changed during inventory inspection",
-    )
+    message = "PR changed during inventory inspection"
+    require(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha), message)
+    require(sha == (pr.get("head") or {}).get("sha"), message)
+    require(detail.get("state") == "open" and (detail.get("base") or {}).get("ref") == "main", message)
+    return sha, count
+
+
+def _inventory_file_paths(number):
+    """Collect distinct changed file paths, including both names for every rename."""
+    seen = set()
     affected = set()
     for row in paginated(f"repos/{REPOSITORY}/pulls/{number}/files"):
         name = row.get("filename")
@@ -126,15 +161,20 @@ def changed_pr_paths(pr):
         if previous is not None:
             require(isinstance(previous, str) and previous, "Invalid rename source")
             affected.add(previous)
+    return affected, len(seen)
+
+
+def changed_pr_paths(pr):
+    """Inventory changed and renamed paths under a stable open-head fence."""
+    number = pr["number"]
+    detail = api(f"repos/{REPOSITORY}/pulls/{number}")
+    sha, count = _initial_pr_inventory(pr, detail)
+    affected, seen_count = _inventory_file_paths(number)
     after = api(f"repos/{REPOSITORY}/pulls/{number}")
-    require(
-        len(seen) == count
-        and after.get("state") == "open"
-        and (after.get("head") or {}).get("sha") == sha
-        and after.get("changed_files") == count
-        and (after.get("base") or {}).get("ref") == "main",
-        "PR changed during inspection; defer refresh",
-    )
+    message = "PR changed during inspection; defer refresh"
+    require(seen_count == count and after.get("changed_files") == count, message)
+    require(after.get("state") == "open" and (after.get("base") or {}).get("ref") == "main", message)
+    require((after.get("head") or {}).get("sha") == sha, message)
     return affected
 
 
@@ -148,11 +188,10 @@ def preflight(base):
     seen = set()
     for pr in paginated(f"repos/{REPOSITORY}/pulls?state=open&base=main"):
         number = pr.get("number")
-        require(
-            type(number) is int and number > 0 and number not in seen
-            and pr.get("state") == "open" and (pr.get("base") or {}).get("ref") == "main",
-            "Invalid open PR inventory",
-        )
+        message = "Invalid open PR inventory"
+        require(type(number) is int and number > 0, message)
+        require(number not in seen, message)
+        require(pr.get("state") == "open" and (pr.get("base") or {}).get("ref") == "main", message)
         seen.add(number)
         paths = changed_pr_paths(pr)
         if pr_shape(pr):
@@ -193,18 +232,39 @@ def readme_skeleton(data):
     return data
 
 
+def _reject_svg_declaration(*_args):
+    """Reject DTD and entity declarations before expansion or external retrieval."""
+    raise RuntimeError("Unexpected XML declaration")
+
+
 def validate_generated_svg(path):
-    # The SVG is generated locally from escaped templates, not fetched XML.
-    # Bound and validate the parser input anyway, without permitting DTDs.
+    """Bound and validate locally generated UTF-8 SVG data before publication."""
     with Path(path).open("rb") as stream:
         data = stream.read(MAX_SVG_BYTES + 1)
     require(len(data) <= MAX_SVG_BYTES, "Generated SVG exceeds size limit")
     text = data.decode("utf-8")
-    require("<!DOCTYPE" not in text and "<!ENTITY" not in text, "Unexpected XML declaration")
-    require(ET.fromstring(text).tag == "{http://www.w3.org/2000/svg}svg", "Invalid SVG")
+    roots = []
+    parser = expat.ParserCreate(namespace_separator="}")
+
+    def start(name, _attributes):
+        """Capture the root tag without retaining a full XML tree."""
+        if not roots:
+            roots.append(name)
+
+    parser.StartElementHandler = start
+    parser.StartDoctypeDeclHandler = _reject_svg_declaration
+    parser.EntityDeclHandler = _reject_svg_declaration
+    parser.ExternalEntityRefHandler = _reject_svg_declaration
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    try:
+        parser.Parse(text, True)
+    except expat.ExpatError as exc:
+        raise RuntimeError("Invalid SVG") from exc
+    require(roots == ["http://www.w3.org/2000/svg}svg"], "Invalid SVG")
 
 
 def changed_generated_files():
+    """Require generated-only regular file changes and preserve unmanaged README content."""
     raw = git("status", "--porcelain=v1", "-z", "--untracked-files=all")
     require(not git("diff", "--summary"), "Unexpected file mode or type change")
     paths = set()
@@ -235,6 +295,7 @@ class PrCreationRejected(RuntimeError):
 def http_response(output):
     # gh api --include prints the status line with LF but headers with CRLF.
     # Parse the status separately, then require a consistent header block.
+    """Extract a qualified status and JSON body from the CLI HTTP receipt; fail on ambiguity."""
     status_line, status_end, rest = output.partition(b"\n")
     if status_line.endswith(b"\r"):
         status_line = status_line[:-1]
@@ -266,10 +327,13 @@ def http_response(output):
 
 
 def strict_json(body):
+    """Decode UTF-8 JSON while rejecting duplicate keys and nonstandard constants."""
     def reject_constant(_value):
+        """Reject nonstandard numeric constants rather than accepting ambiguous provider data."""
         raise ValueError("Nonstandard JSON constant")
 
     def unique_object(pairs):
+        """Build one JSON object while rejecting duplicate field names."""
         result = {}
         for key, value in pairs:
             if key in result:
@@ -282,6 +346,7 @@ def strict_json(body):
 
 def require_pat(token):
     # Format is only a sanity check, not a claim about actual token permissions.
+    """Check the configured publication token format without claiming that its permissions are valid."""
     require(
         any(token.startswith(prefix) and len(token) > len(prefix) for prefix in ("github_pat_", "ghp_"))
         and not any(c.isspace() for c in token),
@@ -290,21 +355,23 @@ def require_pat(token):
 
 
 def pat_environment(token):
+    """Provide the PAT only to the fixed identity and PR subprocesses."""
     require_pat(token)
     env = os.environ.copy()
     # Only the fixed GitHub identity/PR commands receive the PAT. Git, the
     # generators, inventory and cleanup keep the ordinary workflow token.
-    for key in ("GITHUB_TOKEN", PAT_SECRET, "GH_DEBUG", "GH_HOST"):
+    for key in ("GITHUB_TOKEN", PAT_ENVIRONMENT_KEY, "GH_DEBUG", "GH_HOST"):
         env.pop(key, None)
     env["GH_TOKEN"] = token
     return env
 
 
 def verify_pat_owner(token):
+    """Verify that the publication token belongs to the configured profile owner."""
     try:
         login = subprocess.check_output(
-            ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
-            env=pat_environment(token), stderr=subprocess.PIPE,
+            [executable_path("gh"), "api", "--hostname", "github.com", "user", "--jq", ".login"],
+            env=pat_environment(token), stderr=subprocess.PIPE, shell=False,
         ).decode("utf-8").strip()
     except (subprocess.CalledProcessError, UnicodeDecodeError, OSError):
         raise RuntimeError("Profile PR token identity could not be verified") from None
@@ -312,13 +379,14 @@ def verify_pat_owner(token):
 
 
 def create_profile_pr(branch, token):
+    """Open the one managed PR and distinguish explicit rejection from an uncertain creation outcome."""
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     try:
         output = subprocess.check_output(
-            ["gh", "api", "--hostname", "github.com", "--include", f"repos/{REPOSITORY}/pulls", "--method", "POST",
+            [executable_path("gh"), "api", "--hostname", "github.com", "--include", f"repos/{REPOSITORY}/pulls", "--method", "POST",
              "-f", f"title={TITLE}", "-f", f"head={branch}", "-f", "base=main",
              "-f", f"body={MARKER}\nGenerated README sections and profile SVGs only. Ordinary review and merge required."],
-            env=pat_environment(token), stderr=subprocess.PIPE,
+            env=pat_environment(token), stderr=subprocess.PIPE, shell=False,
         )
     except subprocess.CalledProcessError as exc:
         # Only documented, explicit creation-rejection responses qualify for
@@ -327,7 +395,7 @@ def create_profile_pr(branch, token):
         if status in (403, 422):
             try:
                 receipt = strict_json(body)
-            except (ValueError, UnicodeDecodeError):
+            except ValueError:
                 receipt = None
             if isinstance(receipt, dict) and isinstance(receipt.get("message"), str) and receipt["message"].strip():
                 raise PrCreationRejected(f"PR creation rejected (HTTP {status})") from None
@@ -338,6 +406,7 @@ def create_profile_pr(branch, token):
 
 
 def cleanup_rejected_branch(branch, head):
+    """Remove only this run’s exact orphaned ref after a complete PR-absence check."""
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     require(re.fullmatch(r"[0-9a-f]{40}", head), "Invalid generated head")
     query = urlencode({"state": "all", "head": f"{OWNER}:{branch}"})
@@ -358,6 +427,7 @@ def cleanup_rejected_branch(branch, head):
 def generated_digest(base, paths, ref=None):
     # Bind the exact base and every generated path/byte, across step boundary,
     # then rebind the index and actual commit before any remote push.
+    """Bind the base commit and sorted generated path byte digests to a preparation receipt."""
     records = []
     for path in sorted(paths):
         data = Path(path).read_bytes() if ref is None else git("show", f"{ref}:{path}")
@@ -366,7 +436,8 @@ def generated_digest(base, paths, ref=None):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def publish(base, paths, branch, token, expected_digest):
+def _commit_generated_refresh(base, paths, branch, expected_digest):
+    """Create a fresh local branch and confirm the staged and committed generation receipt."""
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     require(paths and "README.md" in paths and set(paths) <= GENERATED, "Invalid substantive publication paths")
     # Create a fresh branch only; never modify main or an existing review HEAD.
@@ -391,6 +462,12 @@ def publish(base, paths, branch, token, expected_digest):
         and generated_digest(base, paths, ref=head) == expected_digest,
         "Committed generated content changed",
     )
+    return head
+
+
+def publish(base, paths, branch, token, expected_digest):
+    """Verify the generation receipt and open an ordinary reviewable PR."""
+    head = _commit_generated_refresh(base, paths, branch, expected_digest)
     if not preflight(base):
         return
     # An empty expected value means the remote ref MUST NOT exist. It does
@@ -418,6 +495,7 @@ def publish(base, paths, branch, token, expected_digest):
 
 
 def hosted_context():
+    """Bind the trusted workflow event, checkout commit and unique managed branch."""
     require(os.environ.get("GITHUB_REPOSITORY") == REPOSITORY, "Unexpected repository")
     require(os.environ.get("GITHUB_REF") == BASE_REF, "Refresh only from main")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
@@ -430,6 +508,7 @@ def hosted_context():
 
 
 def write_prepare_output(digest=None):
+    """Emit the publication decision and optional verified digest for the next workflow step."""
     destination = os.environ.get("GITHUB_OUTPUT")
     require(destination, "Missing workflow output path")
     with Path(destination).open("a", encoding="utf-8") as output:
@@ -442,7 +521,8 @@ def write_prepare_output(digest=None):
 def prepare():
     # This step is never supplied the PAT. Do not run generators if it is
     # accidentally present; the separate publication step injects it later.
-    require(PAT_SECRET not in os.environ, "PR token must not be present during generation")
+    """Generate and inspect profile changes without the publication token; defer on overlap or no substantive change."""
+    require(PAT_ENVIRONMENT_KEY not in os.environ, "PR token must not be present during generation")
     base, _branch = hosted_context()
     require(not git("status", "--porcelain=v1", "-z", "--untracked-files=all"), "Dirty checkout")
     if not preflight(base):
@@ -469,7 +549,8 @@ def prepare():
 def publish_prepared():
     # This step does not run generators. The explicit identity/PR commands
     # receive the PAT via separate child environments; ordinary commands do not.
-    token = os.environ.pop(PAT_SECRET, "")
+    """Revalidate the preparation receipt and owner token before publishing the managed branch."""
+    token = os.environ.pop(PAT_ENVIRONMENT_KEY, "")
     require_pat(token)
     base, branch = hosted_context()
     digest = os.environ.get(PREPARED_DIGEST, "")

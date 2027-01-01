@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Render the light and dark profile overview cards from GitHub repository and calendar metrics."""
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
@@ -27,6 +28,7 @@ GAP = 3
 
 
 def icon_repo(x: int, y: int, color: str) -> str:
+    """Render the repository icon at the supplied SVG position and stroke color."""
     return (
         f'<g transform="translate({x} {y})" fill="none" stroke="{color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'
         '<rect x="1" y="1" width="15" height="17" rx="2"/><path d="M5 1v17"/><path d="M8.5 5h4"/><path d="M8.5 9h4"/>'
@@ -35,6 +37,7 @@ def icon_repo(x: int, y: int, color: str) -> str:
 
 
 def icon_star(x: int, y: int, color: str) -> str:
+    """Render the stars-earned icon at the supplied SVG position and stroke color."""
     return (
         f'<g transform="translate({x} {y})" fill="none" stroke="{color}" stroke-width="1.6" stroke-linejoin="round">'
         '<path d="M9 1.6l2.25 4.55 5.02.73-3.63 3.54.86 5-4.5-2.37-4.5 2.37.86-5L1.73 6.88l5.02-.73z"/>'
@@ -43,6 +46,7 @@ def icon_star(x: int, y: int, color: str) -> str:
 
 
 def icon_pr(x: int, y: int, color: str) -> str:
+    """Render the pull-request branch icon at the supplied SVG position and stroke color."""
     return (
         f'<g transform="translate({x} {y})" fill="none" stroke="{color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'
         '<circle cx="4" cy="4" r="2.2"/><circle cx="4" cy="16" r="2.2"/><circle cx="14" cy="16" r="2.2"/>'
@@ -52,6 +56,7 @@ def icon_pr(x: int, y: int, color: str) -> str:
 
 
 def icon_issue(x: int, y: int, color: str) -> str:
+    """Render the issue icon at the supplied SVG position and stroke color."""
     return (
         f'<g transform="translate({x} {y})" fill="none" stroke="{color}" stroke-width="1.6" stroke-linecap="round">'
         '<circle cx="9" cy="9" r="7.5"/><path d="M9 5.2v5"/>'
@@ -61,6 +66,7 @@ def icon_issue(x: int, y: int, color: str) -> str:
 
 
 def icon_contrib(x: int, y: int, color: str) -> str:
+    """Render the contribution grid icon with a nine-cell opacity progression."""
     squares = []
     for row in range(3):
         for col in range(3):
@@ -81,6 +87,7 @@ ICONS = {
 
 
 def level_for(count: int, max_count: int) -> int:
+    """Map a daily contribution count to one of five relative intensity levels."""
     if count <= 0 or max_count <= 0:
         return 0
     ratio = count / max_count
@@ -94,6 +101,7 @@ def level_for(count: int, max_count: int) -> int:
 
 
 def month_labels(parsed: list[tuple[date, int]], first_sunday: date, muted: str) -> str:
+    """Place each month’s first visible label above its calendar week, within the chart width."""
     labels: list[str] = []
     seen: set[tuple[int, int]] = set()
     for current, _ in parsed:
@@ -112,6 +120,7 @@ def month_labels(parsed: list[tuple[date, int]], first_sunday: date, muted: str)
 
 
 def overview_svg(*, dark: bool) -> str:
+    """Build the overview cards and rolling contribution calendar with the selected palette."""
     repos, stars = owned_public_repo_stats()
     prs = search_total(f"author:{USER} is:pr is:public")
     issues = search_total(f"author:{USER} is:issue is:public")
@@ -203,6 +212,7 @@ def overview_svg(*, dark: bool) -> str:
 
 
 def main() -> None:
+    """Write the two theme variants to the configured generated assets directory."""
     write_text(ASSETS_DIR / "github-overview-light.svg", overview_svg(dark=False))
     write_text(ASSETS_DIR / "github-overview-dark.svg", overview_svg(dark=True))
 

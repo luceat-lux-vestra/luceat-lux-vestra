@@ -27,6 +27,7 @@ on:
       - "tests/test_publish_profile_refresh.py"
       - "tests/test_update_profile_refresh.py"
       - "tests/test_open_source_contributions.py"
+      - "tests/test_profile_transport_security.py"
   push:
     branches: [main]
     paths:
@@ -40,6 +41,7 @@ on:
       - "tests/test_publish_profile_refresh.py"
       - "tests/test_update_profile_refresh.py"
       - "tests/test_open_source_contributions.py"
+      - "tests/test_profile_transport_security.py"
 
 permissions:
   contents: read
@@ -112,6 +114,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_USER: luceat-lux-vestra
+          YOUTRACK_REPORTER: heathkimdev
           BLOG_FEED: https://blog.ox0.uk/rss/
           BLOG_SOURCE_REPO: luceat-lux-vestra/ox0-blog
           BLOG_SOURCE_REF: main
