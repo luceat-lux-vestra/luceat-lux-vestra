@@ -89,14 +89,18 @@ class ProviderEvidenceTests(unittest.TestCase):
 
     def test_repository_inventory_refuses_unverified_values_and_duplicates(self):
         good=self.repo(1,31)
+        profile={**self.repo(2,0),"full_name":f"{update_profile.USER}/{update_profile.USER}"}
+        with patch.object(update_profile,"github_json",return_value=[profile,good]):
+            self.assertEqual(update_profile.owned_public_repo_stats(),(2,31))
         for bad in ({**good,"private":True},{**good,"fork":None},{**good,"stargazers_count":None},
                     {**good,"owner":{"login":"other"}},{**good,"id":True},{**good,"stargazers_count":-1}):
-            with self.subTest(bad=bad),patch.object(update_profile,"github_json",return_value=[bad]),self.assertRaises(RuntimeError):
+            with self.subTest(bad=bad),patch.object(update_profile,"github_json",return_value=[profile,bad]),self.assertRaises(RuntimeError):
                 update_profile.owned_public_repo_stats()
-        with patch.object(update_profile,"github_json",return_value=[good,good]),self.assertRaises(RuntimeError):
-            update_profile.owned_public_repo_stats()
+        for duplicate in (good,{**good,"id":3},{**good,"full_name":f"{update_profile.USER}/another"}):
+            with patch.object(update_profile,"github_json",return_value=[profile,good,duplicate]),self.assertRaisesRegex(RuntimeError,"Duplicate public repository"):
+                update_profile.owned_public_repo_stats()
         for rows in ([],[good]):
-            with patch.object(update_profile,"github_json",return_value=rows),self.assertRaises(RuntimeError):
+            with patch.object(update_profile,"github_json",return_value=rows),self.assertRaisesRegex(RuntimeError,"lacks its own profile"):
                 update_profile.owned_public_repo_stats()
 
     @staticmethod
@@ -122,6 +126,19 @@ class ProviderEvidenceTests(unittest.TestCase):
         with patch.object(update_profile,"github_json",return_value=[manual,auto,fork,other]) as fetch:
             self.assertEqual(update_profile.managed_refresh_evidence(),(1,("2026-12-25","2026-12-26"),2))
             self.assertEqual(fetch.call_args.args[1]["state"],"all")
+
+    def test_verified_other_author_deleted_fork_is_irrelevant_but_owner_is_not(self):
+        manual=self.pull(1,"fix/profile")
+        deleted={**self.pull(2,"automation/profile-refresh-41-1"),"head":{"ref":"automation/profile-refresh-41-1","repo":None},
+                 "user":{"login":"another-contributor"}}
+        with patch.object(update_profile,"github_json",return_value=[manual,deleted]):
+            self.assertEqual(update_profile.managed_refresh_evidence(),(0,(),1))
+        for invalid in ({**deleted,"user":{"login":update_profile.USER}},{**deleted,"user":None},
+                        {**deleted,"user":{"login":" "}}):
+            with patch.object(update_profile,"github_json",return_value=[manual,invalid]),self.assertRaises((RuntimeError,TypeError)):
+                update_profile.managed_refresh_evidence()
+        with patch.object(update_profile,"github_json",return_value=[manual,deleted,deleted]),self.assertRaisesRegex(RuntimeError,"Duplicate profile PR history"):
+            update_profile.managed_refresh_evidence()
 
     def test_independent_public_pr_population_excludes_exact_profile_repo(self):
         def row(repo):

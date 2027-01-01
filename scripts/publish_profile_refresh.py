@@ -339,8 +339,9 @@ def _independent_periodic_change(prior, current):
         prior.outside_profile_prs, prior.manual_profile_prs
     ) != (current.outside_profile_prs, current.manual_profile_prs):
         return True
-    # Date/window movement alone, or changes confined to known automation PR
-    # dates, cannot qualify another refresh even when the seven-day window opens.
+    # Date/window movement with unchanged zero activity cannot qualify. Expiry
+    # of a genuine nonzero day changes the rolling metric itself, not just the
+    # date. Changes confined to managed PR dates remain ambiguous.
     old, new = dict(prior.days), dict(current.days)
     ambiguous = set(prior.managed_days) | set(current.managed_days)
     return any(old.get(day, 0) != new.get(day, 0) for day in (old.keys() | new.keys()) - ambiguous)

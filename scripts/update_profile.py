@@ -1257,18 +1257,24 @@ def _refresh_date(value: Any) -> str:
         raise RuntimeError("Invalid managed refresh activity timestamp") from exc
 
 
-def _profile_pr_identity(row: Any) -> tuple[int, str, bool]:
-    """Read the exact PR number, branch and author from a profile history row."""
+def _profile_pr_identity(row: Any) -> tuple[int, bool]:
+    """Read the exact PR number and author before examining owner-only branch evidence."""
     if not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] <= 0:
         raise RuntimeError("Invalid profile PR history row")
+    actor = row.get("user")
+    login = actor.get("login") if isinstance(actor, dict) else None
+    if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9-]+(?:\[bot\])?", login):
+        raise RuntimeError("Unknown profile PR author identity")
+    return row["number"], login.lower() == USER.lower()
+
+
+def _profile_pr_branch(row: dict[str, Any]) -> str:
+    """An owner-authored historical PR must have an unambiguous branch identity."""
     head = row.get("head")
     ref = head.get("ref") if isinstance(head, dict) else None
     if not isinstance(ref, str):
         raise TypeError("Unknown profile PR branch identity")
-    actor = row.get("user")
-    if not isinstance(actor, dict) or not isinstance(actor.get("login"), str) or not actor["login"]:
-        raise RuntimeError("Unknown profile PR author identity")
-    return row["number"], ref, actor["login"].lower() == USER.lower()
+    return ref
 
 
 def _same_managed_origin(row: dict[str, Any], ref: str, repository: str) -> bool:
@@ -1318,15 +1324,21 @@ def managed_refresh_evidence() -> tuple[int, tuple[str, ...], int]:
         if not isinstance(rows, list) or len(rows) > 100:
             raise RuntimeError("Invalid profile PR history page")
         for row in rows:
-            number, ref, authored = _profile_pr_identity(row)
+            number, authored = _profile_pr_identity(row)
             if number in seen:
                 raise RuntimeError("Duplicate profile PR history row")
             seen.add(number)
+            # Verified other authors cannot affect our historical counts. A
+            # deleted contributor fork is irrelevant here, but remains subject
+            # to the separate strict live-PR overlap and mutation guards.
+            if not authored:
+                continue
+            ref = _profile_pr_branch(row)
             if _same_managed_origin(row, ref, repository):
                 dates.update(_managed_refresh_dates(row, ref, authored))
                 managed += 1
             else:
-                manual += int(authored)
+                manual += 1
         if len(rows) < 100:
             if not seen:
                 raise RuntimeError("Profile PR history unexpectedly empty")

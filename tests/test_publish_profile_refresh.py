@@ -840,6 +840,46 @@ class LocalGitTests(unittest.TestCase):
                           days=self.snapshot.days[1:]+(((self.today+timedelta(days=1)).isoformat(),0),))
         self.assertFalse(refresh._independent_periodic_change(self.snapshot, shifted))
 
+    def test_unknown_historical_pr_baseline_becomes_known_after_real_star_change(self):
+        historical=replace(self.snapshot,managed_refreshes=None,managed_days=(),outside_profile_prs=None,manual_profile_prs=None)
+        self.write_snapshot(historical)
+        self.git("add","assets");self.git("commit","-qm","historical migration snapshot")
+        base=self.git("rev-parse","HEAD").strip()
+        day=self.today.isoformat()
+        current=replace(self.snapshot,public_prs=101,managed_refreshes=1,managed_days=(day,))
+        # Unknown historical independent counts cannot prove a raw PR change.
+        self.assertFalse(refresh._independent_periodic_change(historical,current))
+        self.write_snapshot(current)
+        self.assertIsNone(refresh.publication_reason(base,refresh.changed_generated_files()))
+        current=replace(current,stars=76)
+        self.write_snapshot(current)
+        self.assertEqual(refresh.publication_reason(base,refresh.changed_generated_files()),"owned public repository/star change")
+        # The truthful new snapshot establishes both independent populations.
+        # An outside PR on the same managed day now qualifies even if the raw
+        # index total and calendar have not caught up.
+        self.assertTrue(refresh._independent_periodic_change(current,replace(current,outside_profile_prs=97)))
+        self.assertTrue(refresh._independent_periodic_change(current,replace(current,manual_profile_prs=5)))
+        self.assertFalse(refresh._independent_periodic_change(current,replace(current,public_prs=102)))
+
+    def test_nonzero_rolling_expiry_is_substantive_but_managed_expiry_is_ambiguous(self):
+        end=self.today-timedelta(days=8);start=end-timedelta(days=364)
+        old_days=tuple(((start+timedelta(days=i)).isoformat(),1 if i==0 else 0) for i in range(365))
+        old=replace(self.snapshot,start=start.isoformat(),end=end.isoformat(),days=old_days)
+        self.write_snapshot(old);self.git("add","assets")
+        stamp=end.isoformat()+"T12:00:00+00:00"
+        with patch.dict(os.environ,{"GIT_AUTHOR_DATE":stamp,"GIT_COMMITTER_DATE":stamp}):
+            self.git("commit","-qm","older activity snapshot")
+        base=self.git("rev-parse","HEAD").strip()
+        today_days=tuple((d,0) for d,_ in self.snapshot.days)
+        current=replace(self.snapshot,contributions=0,days=today_days)
+        self.write_snapshot(current)
+        self.assertEqual(refresh.publication_reason(base,refresh.changed_generated_files()),"independent periodic metrics change")
+        zero_old=replace(old,contributions=0,days=tuple((d,0) for d,_ in old.days))
+        self.assertFalse(refresh._independent_periodic_change(zero_old,current))
+        managed_day=(start.isoformat(),)
+        self.assertFalse(refresh._independent_periodic_change(replace(old,managed_refreshes=1,managed_days=managed_day),
+                                                             replace(current,managed_refreshes=1,managed_days=managed_day)))
+
     def test_snapshot_incoherence_stale_date_and_history_refuse(self):
         self.write_snapshot(replace(self.snapshot, stars=76))
         Path("assets/github-overview-light.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
