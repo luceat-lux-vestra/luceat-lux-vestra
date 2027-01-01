@@ -112,6 +112,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_USER: luceat-lux-vestra
+          YOUTRACK_REPORTER: heathkimdev
           BLOG_FEED: https://blog.ox0.uk/rss/
           BLOG_SOURCE_REPO: luceat-lux-vestra/ox0-blog
           BLOG_SOURCE_REF: main

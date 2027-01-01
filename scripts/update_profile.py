@@ -24,6 +24,10 @@ BLOG_SOURCE_REPO = os.environ.get("BLOG_SOURCE_REPO", "luceat-lux-vestra/ox0-blo
 BLOG_SOURCE_REF = os.environ.get("BLOG_SOURCE_REF", "main")
 GITHUB_API = "https://api.github.com"
 GITHUB_GRAPHQL = "https://api.github.com/graphql"
+YOUTRACK_REPORTER = os.environ.get("YOUTRACK_REPORTER", "")
+YOUTRACK_ORIGIN = "https://youtrack.jetbrains.com"
+YOUTRACK_PAGE_SIZE = 42
+YOUTRACK_PAGE_LIMIT = 10
 USER_AGENT = "luceat-lux-vestra-profile-updater/2.0"
 LATEST_WRITING_LIMIT = 5
 NOTABLE_UPSTREAM_LIMIT = 3
@@ -500,6 +504,105 @@ def _upstream_evidence_score(raw: dict[str, Any]) -> int:
     return score
 
 
+def _youtrack_notable_report() -> list[str]:
+    """Select one evidence-rich public report, independently of GitHub slots.
+
+    Anonymous discovery plus explicit unlimited visibility protects reports
+    whose audience is restricted even to registered users. No token is sent,
+    and no issue identifier is manually pinned.
+    """
+    if not YOUTRACK_REPORTER:
+        return []
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", YOUTRACK_REPORTER):
+        raise RuntimeError("YouTrack reporter identity is invalid")
+    eligible_states = {"Open", "In Progress", "Reopened", "Submitted", "Fixed", "Verified"}
+    seen: set[str] = set()
+    candidates: list[tuple[int, datetime, str, str, str]] = []
+    fields = (
+        "idReadable,summary,description,reporter(login),created,visibility($type),"
+        "customFields(name,value(name)),commentsCount"
+    )
+    for page in range(YOUTRACK_PAGE_LIMIT):
+        params = {
+            "query": f"by: {YOUTRACK_REPORTER} sort by: created desc",
+            "fields": fields,
+            "$top": YOUTRACK_PAGE_SIZE,
+            "$skip": page * YOUTRACK_PAGE_SIZE,
+        }
+        url = f"{YOUTRACK_ORIGIN}/api/issues?{urllib.parse.urlencode(params)}"
+        batch = json.loads(request_bytes(url, accept="application/json", authenticated=False))
+        if not isinstance(batch, list) or len(batch) > YOUTRACK_PAGE_SIZE:
+            raise RuntimeError("YouTrack issue search returned an invalid page")
+        for raw in batch:
+            if not isinstance(raw, dict):
+                raise RuntimeError("YouTrack issue search returned an invalid issue")
+            # Do not process, serialize or report any restricted title/body.
+            if raw.get("visibility") != {"$type": "UnlimitedVisibility"}:
+                continue
+            identity = raw.get("idReadable")
+            reporter = raw.get("reporter")
+            if (
+                not isinstance(identity, str)
+                or not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", identity)
+                or not isinstance(reporter, dict)
+                or reporter.get("login") != YOUTRACK_REPORTER
+                or raw.get("$type") != "Issue"
+                or identity in seen
+            ):
+                raise RuntimeError("YouTrack issue identity or author could not be verified")
+            seen.add(identity)
+            custom_fields = raw.get("customFields")
+            if not isinstance(custom_fields, list):
+                raise RuntimeError("YouTrack issue fields are invalid")
+            classification: dict[str, str] = {}
+            for field in custom_fields:
+                if not isinstance(field, dict):
+                    raise RuntimeError("YouTrack issue field is invalid")
+                name = field.get("name")
+                if name not in ("State", "Type"):
+                    continue
+                value = field.get("value")
+                if name in classification or not isinstance(value, dict) or not isinstance(value.get("name"), str):
+                    raise RuntimeError("YouTrack issue classification is invalid")
+                classification[name] = value["name"]
+            if set(classification) != {"State", "Type"}:
+                raise RuntimeError("YouTrack issue classification is incomplete")
+            state = classification["State"]
+            if classification["Type"] != "Bug" or state not in eligible_states:
+                continue
+            body, title = raw.get("description"), raw.get("summary")
+            comments, created_ms = raw.get("commentsCount"), raw.get("created")
+            if (
+                body is not None and not isinstance(body, str)
+                or not isinstance(title, str) or not title.strip()
+                or type(comments) is not int or comments < 0
+                or type(created_ms) is not int or created_ms <= 0
+            ):
+                raise RuntimeError("YouTrack issue evidence is invalid")
+            try:
+                created = datetime.fromtimestamp(created_ms / 1000, timezone.utc)
+            except (OverflowError, OSError, ValueError) as exc:
+                raise RuntimeError("YouTrack issue creation timestamp is invalid") from exc
+            score = _upstream_evidence_score({"body": body, "comments": comments})
+            if score >= NOTABLE_EVIDENCE_THRESHOLD:
+                # Render a literal title, not third-party Markdown or HTML.
+                title = html.escape(" ".join(title.split()), quote=False)
+                title = re.sub(r"([\\\[\]`*_~])", lambda match: chr(92) + match.group(0), title)
+                candidates.append((score, created, identity, title, state))
+        if len(batch) < YOUTRACK_PAGE_SIZE:
+            break
+    else:
+        raise RuntimeError("YouTrack issue search exceeds verification limit")
+    if not candidates:
+        return []
+    _, created, identity, title, state = max(candidates)
+    return [
+        f"- **Issue · YouTrack · {state}** · "
+        f"[JetBrains {identity}: {title}]({YOUTRACK_ORIGIN}/issue/{identity})"
+        f" — {created.date().isoformat()}"
+    ]
+
+
 def _verified_issue_fix(raw: dict[str, Any], item: dict[str, Any]) -> dict[str, Any] | None:
     """Recognize a same-repository merged PR with an explicit closing reference.
 
@@ -641,6 +744,7 @@ def notable_external_contributions() -> tuple[list[str], set[tuple[str, int]]]:
         f" — {iso_date(created)}"
         for _, item, created in selected
     )
+    lines.extend(_youtrack_notable_report())
     return (
         lines or [EMPTY_NOTABLE],
         {item["key"] for _, item, _ in selected} | {item["key"] for item, _, _ in outcomes},

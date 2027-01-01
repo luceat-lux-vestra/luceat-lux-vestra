@@ -10,6 +10,13 @@ class UpdateProfileWorkflowTest(unittest.TestCase):
         self.assertIn('cron: "17 * * * *"', source)
         self.assertIn('BLOG_FEED: https://blog.ox0.uk/rss/', source)
 
+    def test_youtrack_public_identity_is_configured_only_for_generation(self):
+        source = Path('.github/workflows/update-profile.yml').read_text(encoding='utf-8')
+        self.assertEqual(source.count('YOUTRACK_REPORTER: heathkimdev'), 1)
+        prepare, publish = source.split('name: Open ordinary refresh PR from qualified content', 1)
+        self.assertIn('YOUTRACK_REPORTER: heathkimdev', prepare)
+        self.assertNotIn('YOUTRACK_REPORTER', publish)
+
     def test_writing_and_knowledge_keeps_ek_outside_feed_managed_publications(self):
         source = Path('README.md').read_text(encoding='utf-8')
         self.assertIn('## Writing & Knowledge', source)

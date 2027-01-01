@@ -2,6 +2,7 @@ import re
 import json
 import unittest
 import urllib.error
+import urllib.parse
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -988,6 +989,130 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 subject._search_page("issue", self.params, authored=True)
         public.assert_called_once()
+
+
+def youtrack_issue(number=1, *, state="Open", kind="Bug", reporter="reporter",
+                   visibility="UnlimitedVisibility", title="A detailed report", created=1798406394738):
+    return {
+        "$type": "Issue", "idReadable": f"TEST-{number}", "summary": title,
+        "description": (
+            "Steps to reproduce. Expected result. Actual result. Environment. "
+            "Measured 70 MiB RSS. Root cause and performance regression. "
+        ) * 15,
+        "reporter": {"login": reporter}, "created": created,
+        "visibility": {"$type": visibility},
+        "customFields": [
+            {"name": "State", "value": {"name": state}},
+            {"name": "Type", "value": {"name": kind}},
+        ],
+        "commentsCount": 0,
+    }
+
+
+class YouTrackReportTest(unittest.TestCase):
+    def setUp(self):
+        self.reporter = patch.object(subject, "YOUTRACK_REPORTER", "reporter")
+        self.reporter.start()
+        self.addCleanup(self.reporter.stop)
+
+    def test_public_anonymous_ranking_and_exclusion(self):
+        old = youtrack_issue(1, created=1798300000000)
+        new = youtrack_issue(2, title="[code] <img> *text*")
+        short = youtrack_issue(3, title="Short report")
+        short["description"] = "Please fix"
+        excluded = [
+            youtrack_issue(4, visibility="LimitedVisibility", title="private title"),
+            youtrack_issue(5, state="Duplicate"),
+            youtrack_issue(6, state="Answered"),
+            youtrack_issue(7, state="Incomplete"),
+            youtrack_issue(8, kind="Feature"),
+        ]
+        with patch.object(subject, "request_bytes", return_value=json.dumps([old, new, short, *excluded]).encode()) as call:
+            lines = subject._youtrack_notable_report()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("TEST-2", lines[0])
+        self.assertIn("&lt;img&gt;", lines[0])
+        self.assertIn(chr(92) + "[code" + chr(92) + "]", lines[0])
+        self.assertIn(chr(92) + "*text" + chr(92) + "*", lines[0])
+        self.assertNotIn("private title", lines[0])
+        url = urllib.parse.urlparse(call.call_args.args[0])
+        self.assertEqual((url.scheme, url.netloc, url.path), ("https", "youtrack.jetbrains.com", "/api/issues"))
+        self.assertEqual(urllib.parse.parse_qs(url.query)["query"], ["by: reporter sort by: created desc"])
+        self.assertEqual(call.call_args.kwargs, {"accept": "application/json", "authenticated": False})
+
+    def test_disabled_source_does_not_make_network_calls(self):
+        with patch.object(subject, "YOUTRACK_REPORTER", ""), patch.object(subject, "request_bytes") as call:
+            self.assertEqual(subject._youtrack_notable_report(), [])
+        call.assert_not_called()
+
+    def test_missing_visibility_never_publishes(self):
+        raw = youtrack_issue()
+        del raw["visibility"]
+        with patch.object(subject, "request_bytes", return_value=json.dumps([raw]).encode()):
+            self.assertEqual(subject._youtrack_notable_report(), [])
+
+    def test_incorrect_public_author_and_malformed_classification_fail(self):
+        for raw in (youtrack_issue(reporter="another"), {**youtrack_issue(), "customFields": []},
+                    {**youtrack_issue(), "created": True}, {**youtrack_issue(), "idReadable": "TEST-1/unsafe"}):
+            with self.subTest(raw=raw["idReadable"]), patch.object(
+                subject, "request_bytes", return_value=json.dumps([raw]).encode()
+            ):
+                with self.assertRaises(RuntimeError):
+                    subject._youtrack_notable_report()
+
+    def test_paginated_reports_select_global_best_and_detect_repeat(self):
+        top = youtrack_issue(1, created=1798300000000)
+        next_row = youtrack_issue(2)
+        with patch.object(subject, "YOUTRACK_PAGE_SIZE", 1), patch.object(
+            subject, "request_bytes", side_effect=[json.dumps([top]).encode(), json.dumps([next_row]).encode(), b"[]"]
+        ) as calls:
+            self.assertIn("TEST-2", subject._youtrack_notable_report()[0])
+        self.assertEqual([urllib.parse.parse_qs(urllib.parse.urlparse(c.args[0]).query)["$skip"]
+                          for c in calls.call_args_list], [["0"], ["1"], ["2"]])
+        with patch.object(subject, "YOUTRACK_PAGE_SIZE", 1), patch.object(
+            subject, "request_bytes", return_value=json.dumps([top]).encode()
+        ):
+            with self.assertRaises(RuntimeError):
+                subject._youtrack_notable_report()
+
+    def test_page_limit_fails_instead_of_using_partial_population(self):
+        with patch.object(subject, "YOUTRACK_PAGE_SIZE", 1), patch.object(subject, "YOUTRACK_PAGE_LIMIT", 2), patch.object(
+            subject, "request_bytes", side_effect=[json.dumps([youtrack_issue(n)]).encode() for n in (1, 2)]
+        ):
+            with self.assertRaises(RuntimeError):
+                subject._youtrack_notable_report()
+
+    def test_extra_slot_retains_existing_github_reports_and_github_keys(self):
+        reports = [issue("public/project", n) for n in range(1, 5)]
+        for report in reports:
+            report["body"] = youtrack_issue()["description"]
+        api, _ = mock_api(authored_issues=reports)
+        with patch.object(subject, "github_json", side_effect=api), patch.object(
+            subject, "request_bytes", return_value=json.dumps([youtrack_issue()]).encode()
+        ):
+            lines, keys = subject.notable_external_contributions()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(len(keys), 3)
+        self.assertTrue(all(repo == "public/project" for repo, _ in keys))
+        self.assertIn("YouTrack", lines[-1])
+
+    def test_upstream_failure_leaves_readme_whole(self):
+        readme = "\n".join(f"{start}\n- previous {section}\n{end}"
+                           for section, (start, end) in subject.SECTIONS.items())
+        api, _ = mock_api()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "README.md"
+            path.write_text(readme, encoding="utf-8")
+            with (
+                patch.object(subject, "README_PATH", path),
+                patch.object(subject, "github_json", side_effect=api),
+                patch.object(subject, "request_bytes", side_effect=OSError("unavailable")),
+                patch.object(subject, "latest_writing", return_value=["- new writing"]),
+                patch.object(subject, "generate_github_assets") as assets,
+            ):
+                self.assertEqual(subject.main(), 1)
+            self.assertEqual(path.read_text(encoding="utf-8"), readme)
+            assets.assert_not_called()
 
 
 if __name__ == "__main__":
