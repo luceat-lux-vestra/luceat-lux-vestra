@@ -6,16 +6,21 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 from xml.parsers import expat
 
 if __package__:
     from .update_profile import TOKEN as NATIVE_API_TOKEN
-    from .update_profile import github_json
+    from .update_profile import github_json, metric_asset_contents
+    from .github_metrics_snapshot import SNAPSHOT_PATH, load_snapshot
+    from .render_github_overview import overview_svg
 else:
     from update_profile import TOKEN as NATIVE_API_TOKEN
-    from update_profile import github_json
+    from update_profile import github_json, metric_asset_contents
+    from github_metrics_snapshot import SNAPSHOT_PATH, load_snapshot
+    from render_github_overview import overview_svg
 
 REPOSITORY = "luceat-lux-vestra/luceat-lux-vestra"
 OWNER = REPOSITORY.split("/", 1)[0]
@@ -30,6 +35,7 @@ BOT_NAME = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 GENERATED = frozenset({
     "README.md",
+    SNAPSHOT_PATH,
     "assets/github-contributions-dark.svg",
     "assets/github-contributions-light.svg",
     "assets/github-overview-dark.svg",
@@ -39,6 +45,7 @@ GENERATED = frozenset({
 })
 SECTIONS = ("SELECTED-WORK", "LATEST-WRITING", "OSS-NOTABLE", "OSS-CONTRIBUTIONS")
 MAX_SVG_BYTES = 1024 * 1024
+PERIODIC_SNAPSHOT_DAYS = 7
 PAGE_SIZE = 100
 MAX_PAGES = 30  # GitHub's pull-request files endpoint returns at most 3000.
 
@@ -61,7 +68,7 @@ def executable_path(name):
 
 def git(*args):
     """Run only read-only Git operations and return stdout for exact comparison."""
-    require(args and args[0] in ("status", "diff", "show", "rev-parse"), "Unexpected Git read operation")
+    require(args and args[0] in ("status", "diff", "show", "rev-parse", "log"), "Unexpected Git read operation")
     return subprocess.check_output([executable_path("git"), *args], shell=False)
 
 
@@ -283,9 +290,84 @@ def changed_generated_files():
             readme_skeleton(git("show", "HEAD:README.md")) == skeleton,
             "Unmanaged README content changed",
         )
-    for path in paths - {"README.md"}:
+    for path in paths - {"README.md", SNAPSHOT_PATH}:
         validate_generated_svg(path)
+    if SNAPSHOT_PATH in paths:
+        load_snapshot(Path(SNAPSHOT_PATH).read_bytes())
     return sorted(paths)
+
+
+def _snapshot_files(snapshot):
+    """All six visible SVG variants must be byte-identical to this one snapshot."""
+    contents = metric_asset_contents(snapshot)
+    for theme, dark in (("light", False), ("dark", True)):
+        contents[f"github-overview-{theme}.svg"] = overview_svg(snapshot, dark=dark)
+    return {"assets/" + name: data.encode("utf-8") for name, data in contents.items()}
+
+
+def _validated_snapshot(ref=None):
+    def read(path):
+        return Path(path).read_bytes() if ref is None else git("show", f"{ref}:{path}")
+    snapshot = load_snapshot(read(SNAPSHOT_PATH))
+    for path, expected in _snapshot_files(snapshot).items():
+        require(read(path) == expected, "Generated SVG does not match its canonical metrics snapshot")
+    return snapshot
+
+
+def _published_snapshot_day(base):
+    """Actual protected-main publication history, not a stale PR's generation date."""
+    require(git("rev-parse", "--is-shallow-repository").strip() == b"false", "Snapshot publication history is shallow")
+    raw = git("log", "-1", "--first-parent", "--format=%cI", base, "--", SNAPSHOT_PATH).decode("ascii").strip()
+    try:
+        published = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise RuntimeError("Missing verified snapshot publication date") from exc
+    require(published.tzinfo is not None, "Snapshot publication date lacks timezone")
+    return published.astimezone(timezone.utc).date()
+
+
+def _independent_periodic_change(prior, current):
+    """Weekly eligibility ignores self-generated PRs and ambiguous calendar-only dates.
+
+    The displayed raw PR total is never used as independent evidence: delayed
+    indexing of historical managed PRs can change it in either direction.
+    Separately qualified outside-profile and manual profile counts are safe.
+    """
+    if prior.public_issues != current.public_issues:
+        return True
+    if prior.outside_profile_prs is not None and (
+        prior.outside_profile_prs, prior.manual_profile_prs
+    ) != (current.outside_profile_prs, current.manual_profile_prs):
+        return True
+    # Date/window movement alone, or changes confined to known automation PR
+    # dates, cannot qualify another refresh even when the seven-day window opens.
+    old, new = dict(prior.days), dict(current.days)
+    ambiguous = set(prior.managed_days) | set(current.managed_days)
+    return any(old.get(day, 0) != new.get(day, 0) for day in (old.keys() | new.keys()) - ambiguous)
+
+
+def publication_reason(base, paths, *, today=None):
+    """Requalify actual content in both steps; only genuine stats-only changes may publish."""
+    require(paths and set(paths) <= GENERATED, "Invalid generated publication paths")
+    prior, current = _validated_snapshot(base), _validated_snapshot()
+    today = today or datetime.now(timezone.utc).date()
+    require(current.end == today.isoformat() and current.end >= prior.end,
+            "Prepared metrics snapshot date is stale or future")
+    require(current.managed_refreshes is not None, "Prepared metrics lack managed refresh evidence")
+    if prior.managed_refreshes is not None:
+        require(current.managed_refreshes >= prior.managed_refreshes and set(prior.managed_days) <= set(current.managed_days),
+                "Managed refresh history regressed")
+    published = _published_snapshot_day(base)
+    require(published <= today and published.isoformat() >= prior.end, "Unverified snapshot publication date")
+    if "README.md" in paths:
+        return "managed README content"
+    if prior == current or SNAPSHOT_PATH not in paths:
+        return None
+    if (prior.repos, prior.stars) != (current.repos, current.stars):
+        return "owned public repository/star change"
+    if (today - published).days < PERIODIC_SNAPSHOT_DAYS:
+        return None
+    return "independent periodic metrics change" if _independent_periodic_change(prior, current) else None
 
 
 class PrCreationRejected(RuntimeError):
@@ -385,7 +467,7 @@ def create_profile_pr(branch, token):
         output = subprocess.check_output(
             [executable_path("gh"), "api", "--hostname", "github.com", "--include", f"repos/{REPOSITORY}/pulls", "--method", "POST",
              "-f", f"title={TITLE}", "-f", f"head={branch}", "-f", "base=main",
-             "-f", f"body={MARKER}\nGenerated README sections and profile SVGs only. Ordinary review and merge required."],
+             "-f", f"body={MARKER}\nGenerated managed README sections and/or canonical profile metric snapshot and SVGs only. Ordinary review and merge required."],
             env=pat_environment(token), stderr=subprocess.PIPE, shell=False,
         )
     except subprocess.CalledProcessError as exc:
@@ -439,7 +521,7 @@ def generated_digest(base, paths, ref=None):
 def _commit_generated_refresh(base, paths, branch, expected_digest):
     """Create a fresh local branch and confirm the staged and committed generation receipt."""
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
-    require(paths and "README.md" in paths and set(paths) <= GENERATED, "Invalid substantive publication paths")
+    require(publication_reason(base, paths), "No qualified generated publication change")
     # Create a fresh branch only; never modify main or an existing review HEAD.
     run("git", "switch", "-c", branch)
     run("git", "add", "--", *paths)
@@ -536,13 +618,12 @@ def prepare():
         print("Profile content is already current.")
         write_prepare_output()
         return
-    # Owner-authored maintenance PRs contribute to the owner's GitHub metrics.
-    # Publish statistics only alongside a real change in the managed README;
-    # an SVG-only change must not create another counted maintenance PR.
-    if "README.md" not in paths:
-        print("Only profile statistics changed; retain the last substantive refresh snapshot.")
+    reason = publication_reason(base, paths)
+    if reason is None:
+        print("No independently qualified profile change; retain the last published snapshot.")
         write_prepare_output()
         return
+    print(f"Profile refresh qualified: {reason}.")
     write_prepare_output(generated_digest(base, paths))
 
 
@@ -556,8 +637,8 @@ def publish_prepared():
     digest = os.environ.get(PREPARED_DIGEST, "")
     require(re.fullmatch(r"[0-9a-f]{64}", digest), "Missing valid prepared digest")
     paths = changed_generated_files()
-    require("README.md" in paths, "No substantive prepared README change")
     require(generated_digest(base, paths) == digest, "Prepared generated content changed")
+    require(publication_reason(base, paths), "No qualified prepared publication change")
     if not preflight(base):
         return
     verify_pat_owner(token)

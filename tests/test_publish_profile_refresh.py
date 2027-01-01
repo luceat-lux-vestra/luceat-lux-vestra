@@ -5,10 +5,13 @@ import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch, sentinel
 
 from scripts import publish_profile_refresh as refresh
+from scripts.github_metrics_snapshot import MetricsSnapshot, SNAPSHOT_PATH
 
 SHA = "a" * 40
 OTHER = "b" * 40
@@ -424,11 +427,22 @@ class LocalGitTests(unittest.TestCase):
         )
         Path("README.md").write_text(self.readme)
         Path("assets").mkdir()
-        Path("assets/github-stats-light.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+        self.today = datetime.now(timezone.utc).date()
+        start = self.today - timedelta(days=364)
+        days = tuple(((start + timedelta(days=i)).isoformat(), 1 if i == 10 else 0) for i in range(365))
+        self.snapshot = MetricsSnapshot(20, 74, 100, 50, 1, start.isoformat(), self.today.isoformat(), days, 0, (), 96, 4)
+        self.write_snapshot(self.snapshot)
         Path("unrelated.txt").write_text("preserve")
         self.git("add", ".")
         self.git("commit", "-qm", "base")
         self.base = self.git("rev-parse", "HEAD").strip()
+
+    @staticmethod
+    def write_snapshot(snapshot):
+        """Create the actual coherent generated fixture, not mocked SVG fragments."""
+        Path(SNAPSHOT_PATH).write_bytes(snapshot.canonical_bytes())
+        for path, data in refresh._snapshot_files(snapshot).items():
+            Path(path).write_bytes(data)
 
     @staticmethod
     def git(*args):
@@ -678,14 +692,16 @@ class LocalGitTests(unittest.TestCase):
             publish.assert_called_once_with(self.base, ["README.md"], BRANCH, DUMMY_PAT, digest)
 
     def test_self_generated_metrics_only_no_publication_even_when_stats_change(self):
-        """Statistics-only churn cannot cause owner-authored PR feedback."""
-        stats = Path("assets/github-stats-light.svg")
+        """Own PR/count/date churn never causes the next refresh PR."""
+        day = self.today.isoformat()
+        own = replace(self.snapshot, public_prs=101, contributions=2,
+                      days=tuple((d, n + (d == day)) for d, n in self.snapshot.days),
+                      managed_refreshes=1, managed_days=(day,))
 
         def self_metric_change(*args):
-            """Produce statistics-only changes without touching substantive README content."""
             self.check_native()
             if args[-1] == "scripts/render_github_overview.py":
-                stats.write_text('<svg xmlns="http://www.w3.org/2000/svg"><text>101</text></svg>')
+                self.write_snapshot(own)
 
         with patch.dict(os.environ, self.step_env()), patch.object(refresh, "preflight", return_value=True), \
                 patch.object(refresh, "run", side_effect=self_metric_change), \
@@ -694,30 +710,147 @@ class LocalGitTests(unittest.TestCase):
             identity.assert_not_called()
             publish.assert_not_called()
         self.assertEqual((self.root / "prepare-output").read_text(), "publish=false\n")
-        self.assertEqual(refresh.changed_generated_files(), [str(stats)])
+        self.assertNotIn("README.md", refresh.changed_generated_files())
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
-        with self.assertRaisesRegex(RuntimeError, "substantive"):
-            refresh.publish(self.base, [str(stats)], BRANCH, DUMMY_CLASSIC_PAT, "a" * 64)
+        with self.assertRaisesRegex(RuntimeError, "qualified"):
+            refresh.publish(self.base, refresh.changed_generated_files(), BRANCH, DUMMY_CLASSIC_PAT, "a" * 64)
 
     def test_substantive_readme_change_carries_stats_snapshot_in_same_pr(self):
-        """A substantive README change publishes its corresponding metrics snapshot together."""
-        stats = Path("assets/github-stats-light.svg")
-
+        """A real managed README change publishes the corresponding coherent metrics."""
         def substantive_and_stats(*args):
-            """Produce a managed README change and matching statistics snapshot."""
             self.check_native()
             if args[-1] == "scripts/update_profile.py":
                 Path("README.md").write_text(self.readme.replace("old", "genuine article update"))
             if args[-1] == "scripts/render_github_overview.py":
-                stats.write_text('<svg xmlns="http://www.w3.org/2000/svg"><text>101</text></svg>')
+                self.write_snapshot(replace(self.snapshot, stars=76))
 
         digest = self.prepare_digest(substantive_and_stats)
+        paths = refresh.changed_generated_files()
+        self.assertIn("README.md", paths)
+        self.assertIn(SNAPSHOT_PATH, paths)
         env = {**self.step_env(), refresh.PAT_ENVIRONMENT_KEY: DUMMY_CLASSIC_PAT, refresh.PREPARED_DIGEST: digest}
         with patch.dict(os.environ, env), patch.object(refresh, "preflight", return_value=True), \
                 patch.object(refresh, "verify_pat_owner") as identity, patch.object(refresh, "publish") as publish:
             refresh.publish_prepared()
             identity.assert_called_once_with(DUMMY_CLASSIC_PAT)
-            publish.assert_called_once_with(self.base, ["README.md", str(stats)], BRANCH, DUMMY_CLASSIC_PAT, digest)
+            publish.assert_called_once_with(self.base, paths, BRANCH, DUMMY_CLASSIC_PAT, digest)
+
+    def test_star_only_and_repo_only_changes_qualify_without_readme(self):
+        for candidate in (replace(self.snapshot, stars=76), replace(self.snapshot, repos=21), replace(self.snapshot, stars=73)):
+            with self.subTest(candidate=candidate):
+                self.write_snapshot(candidate)
+                paths = refresh.changed_generated_files()
+                self.assertNotIn("README.md", paths)
+                self.assertIn(SNAPSHOT_PATH, paths)
+                self.assertEqual(refresh.publication_reason(self.base, paths), "owned public repository/star change")
+
+    def test_real_stats_only_branch_push_and_next_self_count_do_not_open_again(self):
+        bare = self.root / "remote.git"
+        self.git("init", "-q", "--bare", str(bare))
+        self.git("remote", "add", "origin", str(bare))
+        self.git("push", "-q", "origin", "main")
+        current = replace(self.snapshot, stars=76)
+        def generator(*args):
+            self.check_native()
+            if args[-1] == "scripts/render_github_overview.py":
+                self.write_snapshot(current)
+        digest = self.prepare_digest(generator)
+        paths = refresh.changed_generated_files()
+        self.assertNotIn("README.md", paths)
+        def create_pr(branch, token):
+            self.assertEqual(token, DUMMY_PAT)
+            receipt = pr(branch=branch, managed=True)
+            receipt["head"]["sha"] = self.git("rev-parse", "HEAD").strip()
+            return receipt
+        with patch.dict(os.environ, {**self.step_env(), refresh.PAT_ENVIRONMENT_KEY: DUMMY_PAT, refresh.PREPARED_DIGEST: digest}), \
+                patch.object(refresh, "preflight", return_value=True), patch.object(refresh, "verify_pat_owner"), \
+                patch.object(refresh, "create_profile_pr", side_effect=create_pr) as post:
+            refresh.publish_prepared()
+            post.assert_called_once_with(BRANCH, DUMMY_PAT)
+        head = self.git("rev-parse", "HEAD").strip()
+        self.assertEqual(self.git("diff", "--name-only", self.base, head).splitlines(), paths)
+        self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", "refs/heads/main").strip(), self.base)
+        self.assertEqual(self.git("--git-dir", str(bare), "rev-parse", f"refs/heads/{BRANCH}").strip(), head)
+        self.assertEqual(Path("README.md").read_text(), self.readme)
+        # Model the ordinary protected merge having published this exact snapshot.
+        self.git("switch", "main")
+        self.git("merge", "--ff-only", head)
+        base = self.git("rev-parse", "HEAD").strip()
+        day = self.today.isoformat()
+        own = replace(current, public_prs=current.public_prs+1, managed_refreshes=1, managed_days=(day,),
+                      contributions=current.contributions+1, days=tuple((d,n+(d==day)) for d,n in current.days))
+        self.write_snapshot(own)
+        self.assertIsNone(refresh.publication_reason(base, refresh.changed_generated_files()))
+        self.assertFalse(refresh._independent_periodic_change(current, own))
+
+    def test_weekly_after_protected_publication_age_not_generation_date(self):
+        # Simulate a snapshot generated 10 days earlier but merged today. Only
+        # the actual protected-main history, not its historical SVG date, gates cadence.
+        old_end = self.today-timedelta(days=10)
+        old_start = old_end-timedelta(days=364)
+        days = tuple(((old_start+timedelta(days=i)).isoformat(), 0) for i in range(365))
+        stale = MetricsSnapshot(20,74,100,50,0,old_start.isoformat(),old_end.isoformat(),days,0,(),96,4)
+        self.write_snapshot(stale);self.git("add", "assets");self.git("commit", "-qm", "late snapshot merge")
+        base = self.git("rev-parse", "HEAD").strip()
+        independent = replace(self.snapshot, public_prs=102, outside_profile_prs=97, managed_refreshes=1, managed_days=(old_end.isoformat(),))
+        self.write_snapshot(independent)
+        paths = refresh.changed_generated_files()
+        self.assertIsNone(refresh.publication_reason(base, paths))
+        with patch.object(refresh, "_published_snapshot_day", return_value=self.today-timedelta(days=7)):
+            self.assertEqual(refresh.publication_reason(base, paths), "independent periodic metrics change")
+
+    def test_weekly_real_main_history_admits_independent_change_only(self):
+        end = self.today-timedelta(days=8); start=end-timedelta(days=364)
+        days=tuple(((start+timedelta(days=i)).isoformat(),0) for i in range(365))
+        old=MetricsSnapshot(20,74,100,50,0,start.isoformat(),end.isoformat(),days,0,(),96,4)
+        self.write_snapshot(old);self.git("add","assets")
+        # Real local Git history with a qualifying older main snapshot commit.
+        stamp=end.isoformat()+"T12:00:00+00:00"
+        with patch.dict(os.environ,{"GIT_AUTHOR_DATE":stamp,"GIT_COMMITTER_DATE":stamp}):
+            self.git("commit","-qm","older protected snapshot")
+        base=self.git("rev-parse","HEAD").strip()
+        self.assertEqual(refresh._published_snapshot_day(base),end)
+        shifted=replace(old,start=(self.today-timedelta(days=364)).isoformat(),end=self.today.isoformat(),
+                        days=tuple(((self.today-timedelta(days=364-i)).isoformat(),0) for i in range(365)))
+        self.write_snapshot(shifted)
+        self.assertIsNone(refresh.publication_reason(base,refresh.changed_generated_files()))
+        own=replace(shifted,public_prs=101,managed_refreshes=1,managed_days=(self.today.isoformat(),),
+                    contributions=1,days=shifted.days[:-1]+((self.today.isoformat(),1),))
+        self.write_snapshot(own)
+        self.assertIsNone(refresh.publication_reason(base,refresh.changed_generated_files()))
+        self.write_snapshot(replace(own,public_prs=102,manual_profile_prs=5))
+        self.assertEqual(refresh.publication_reason(base,refresh.changed_generated_files()),"independent periodic metrics change")
+
+    def test_periodic_only_independent_activity_and_no_timestamp_churn(self):
+        day = self.today.isoformat()
+        own = replace(self.snapshot, public_prs=101, managed_refreshes=1, managed_days=(day,), contributions=2,
+                      days=tuple((d,n+(d==day)) for d,n in self.snapshot.days))
+        self.assertFalse(refresh._independent_periodic_change(self.snapshot, own))
+        self.assertFalse(refresh._independent_periodic_change(self.snapshot, replace(own, public_prs=100))) # search lag
+        self.assertFalse(refresh._independent_periodic_change(self.snapshot, replace(own, public_prs=103))) # delayed historical indexing
+        self.assertFalse(refresh._independent_periodic_change(self.snapshot, replace(own, public_prs=99))) # index drops historical managed PR
+        self.assertTrue(refresh._independent_periodic_change(self.snapshot, replace(own, public_prs=102, manual_profile_prs=5)))
+        self.assertTrue(refresh._independent_periodic_change(self.snapshot, replace(own, public_prs=102, outside_profile_prs=97)))
+        self.assertTrue(refresh._independent_periodic_change(self.snapshot, replace(own, public_issues=51)))
+        day2 = (self.today-timedelta(days=1)).isoformat()
+        real = replace(own, contributions=3, days=tuple((d,n+(d==day2)) for d,n in own.days))
+        self.assertTrue(refresh._independent_periodic_change(self.snapshot, real))
+        shifted = replace(self.snapshot, start=(date.fromisoformat(self.snapshot.start)+timedelta(days=1)).isoformat(),
+                          end=(self.today+timedelta(days=1)).isoformat(),
+                          days=self.snapshot.days[1:]+(((self.today+timedelta(days=1)).isoformat(),0),))
+        self.assertFalse(refresh._independent_periodic_change(self.snapshot, shifted))
+
+    def test_snapshot_incoherence_stale_date_and_history_refuse(self):
+        self.write_snapshot(replace(self.snapshot, stars=76))
+        Path("assets/github-overview-light.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+        with self.assertRaisesRegex(RuntimeError, "match its canonical"):
+            refresh.publication_reason(self.base, refresh.changed_generated_files())
+        self.write_snapshot(replace(self.snapshot, stars=76))
+        with self.assertRaisesRegex(RuntimeError, "date is stale or future"):
+            refresh.publication_reason(self.base, refresh.changed_generated_files(), today=self.today+timedelta(days=1))
+        self.write_snapshot(replace(self.snapshot, public_issues=51))
+        with patch.object(refresh, "_published_snapshot_day", side_effect=RuntimeError("Snapshot publication history is shallow")), self.assertRaisesRegex(RuntimeError, "shallow"):
+            refresh.publication_reason(self.base, refresh.changed_generated_files())
 
     def test_changed_bytes_between_steps_are_rejected_before_any_publication(self):
         """Prepared bytes altered across workflow steps fail before remote publication."""
