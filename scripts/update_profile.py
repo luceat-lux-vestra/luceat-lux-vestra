@@ -11,7 +11,7 @@ import sys
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -504,6 +504,93 @@ def _upstream_evidence_score(raw: dict[str, Any]) -> int:
     return score
 
 
+def _youtrack_identity(raw: dict[str, Any], seen: set[str]) -> str:
+    identity = raw.get("idReadable")
+    reporter = raw.get("reporter")
+    if (
+        not isinstance(identity, str)
+        or not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", identity)
+        or not isinstance(reporter, dict)
+        or reporter.get("login") != YOUTRACK_REPORTER
+        or raw.get("$type") != "Issue"
+        or identity in seen
+    ):
+        raise RuntimeError("YouTrack issue identity or author could not be verified")
+    seen.add(identity)
+    return identity
+
+
+def _youtrack_classification(raw: dict[str, Any]) -> dict[str, str]:
+    custom_fields = raw.get("customFields")
+    if not isinstance(custom_fields, list):
+        raise TypeError("YouTrack issue fields are invalid")
+    classification: dict[str, str] = {}
+    for field in custom_fields:
+        if not isinstance(field, dict):
+            raise TypeError("YouTrack issue field is invalid")
+        name = field.get("name")
+        if name not in ("State", "Type"):
+            continue
+        value = field.get("value")
+        if name in classification or not isinstance(value, dict) or not isinstance(value.get("name"), str):
+            raise RuntimeError("YouTrack issue classification is invalid")
+        classification[name] = value["name"]
+    if set(classification) != {"State", "Type"}:
+        raise RuntimeError("YouTrack issue classification is incomplete")
+    return classification
+
+
+def _youtrack_evidence(raw: dict[str, Any]) -> tuple[str | None, str, int, datetime]:
+    body, title = raw.get("description"), raw.get("summary")
+    comments, created_ms = raw.get("commentsCount"), raw.get("created")
+    if (
+        body is not None and not isinstance(body, str)
+        or not isinstance(title, str) or not title.strip()
+        or type(comments) is not int or comments < 0
+        or type(created_ms) is not int or created_ms <= 0
+    ):
+        raise RuntimeError("YouTrack issue evidence is invalid")
+    try:
+        created = datetime.fromtimestamp(created_ms / 1000, UTC)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise RuntimeError("YouTrack issue creation timestamp is invalid") from exc
+    return body, title, comments, created
+
+
+def _youtrack_candidate(raw: dict[str, Any], identity: str) -> tuple[int, datetime, str, str, str] | None:
+    classification = _youtrack_classification(raw)
+    state = classification["State"]
+    eligible_states = {"Open", "In Progress", "Reopened", "Submitted", "Fixed", "Verified"}
+    if classification["Type"] != "Bug" or state not in eligible_states:
+        return None
+    body, title, comments, created = _youtrack_evidence(raw)
+    score = _upstream_evidence_score({"body": body, "comments": comments})
+    if score < NOTABLE_EVIDENCE_THRESHOLD:
+        return None
+    # Render a literal title, not third-party Markdown or HTML.
+    title = html.escape(" ".join(title.split()), quote=False)
+    title = re.sub(r"([\\\[\]`*_~])", lambda match: chr(92) + match.group(0), title)
+    return score, created, identity, title, state
+
+
+def _youtrack_page(page: int) -> list[dict[str, Any]]:
+    fields = (
+        "idReadable,summary,description,reporter(login),created,visibility($type),"
+        "customFields(name,value(name)),commentsCount"
+    )
+    params = {
+        "query": f"by: {YOUTRACK_REPORTER} sort by: created desc",
+        "fields": fields,
+        "$top": YOUTRACK_PAGE_SIZE,
+        "$skip": page * YOUTRACK_PAGE_SIZE,
+    }
+    url = f"{YOUTRACK_ORIGIN}/api/issues?{urllib.parse.urlencode(params)}"
+    batch = json.loads(request_bytes(url, accept="application/json", authenticated=False))
+    if not isinstance(batch, list) or len(batch) > YOUTRACK_PAGE_SIZE:
+        raise RuntimeError("YouTrack issue search returned an invalid page")
+    return batch
+
+
 def _youtrack_notable_report() -> list[str]:
     """Select one evidence-rich public report, independently of GitHub slots.
 
@@ -515,80 +602,19 @@ def _youtrack_notable_report() -> list[str]:
         return []
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", YOUTRACK_REPORTER):
         raise RuntimeError("YouTrack reporter identity is invalid")
-    eligible_states = {"Open", "In Progress", "Reopened", "Submitted", "Fixed", "Verified"}
     seen: set[str] = set()
     candidates: list[tuple[int, datetime, str, str, str]] = []
-    fields = (
-        "idReadable,summary,description,reporter(login),created,visibility($type),"
-        "customFields(name,value(name)),commentsCount"
-    )
     for page in range(YOUTRACK_PAGE_LIMIT):
-        params = {
-            "query": f"by: {YOUTRACK_REPORTER} sort by: created desc",
-            "fields": fields,
-            "$top": YOUTRACK_PAGE_SIZE,
-            "$skip": page * YOUTRACK_PAGE_SIZE,
-        }
-        url = f"{YOUTRACK_ORIGIN}/api/issues?{urllib.parse.urlencode(params)}"
-        batch = json.loads(request_bytes(url, accept="application/json", authenticated=False))
-        if not isinstance(batch, list) or len(batch) > YOUTRACK_PAGE_SIZE:
-            raise RuntimeError("YouTrack issue search returned an invalid page")
+        batch = _youtrack_page(page)
         for raw in batch:
             if not isinstance(raw, dict):
-                raise RuntimeError("YouTrack issue search returned an invalid issue")
+                raise TypeError("YouTrack issue search returned an invalid issue")
             # Do not process, serialize or report any restricted title/body.
             if raw.get("visibility") != {"$type": "UnlimitedVisibility"}:
                 continue
-            identity = raw.get("idReadable")
-            reporter = raw.get("reporter")
-            if (
-                not isinstance(identity, str)
-                or not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", identity)
-                or not isinstance(reporter, dict)
-                or reporter.get("login") != YOUTRACK_REPORTER
-                or raw.get("$type") != "Issue"
-                or identity in seen
-            ):
-                raise RuntimeError("YouTrack issue identity or author could not be verified")
-            seen.add(identity)
-            custom_fields = raw.get("customFields")
-            if not isinstance(custom_fields, list):
-                raise RuntimeError("YouTrack issue fields are invalid")
-            classification: dict[str, str] = {}
-            for field in custom_fields:
-                if not isinstance(field, dict):
-                    raise RuntimeError("YouTrack issue field is invalid")
-                name = field.get("name")
-                if name not in ("State", "Type"):
-                    continue
-                value = field.get("value")
-                if name in classification or not isinstance(value, dict) or not isinstance(value.get("name"), str):
-                    raise RuntimeError("YouTrack issue classification is invalid")
-                classification[name] = value["name"]
-            if set(classification) != {"State", "Type"}:
-                raise RuntimeError("YouTrack issue classification is incomplete")
-            state = classification["State"]
-            if classification["Type"] != "Bug" or state not in eligible_states:
-                continue
-            body, title = raw.get("description"), raw.get("summary")
-            comments, created_ms = raw.get("commentsCount"), raw.get("created")
-            if (
-                body is not None and not isinstance(body, str)
-                or not isinstance(title, str) or not title.strip()
-                or type(comments) is not int or comments < 0
-                or type(created_ms) is not int or created_ms <= 0
-            ):
-                raise RuntimeError("YouTrack issue evidence is invalid")
-            try:
-                created = datetime.fromtimestamp(created_ms / 1000, timezone.utc)
-            except (OverflowError, OSError, ValueError) as exc:
-                raise RuntimeError("YouTrack issue creation timestamp is invalid") from exc
-            score = _upstream_evidence_score({"body": body, "comments": comments})
-            if score >= NOTABLE_EVIDENCE_THRESHOLD:
-                # Render a literal title, not third-party Markdown or HTML.
-                title = html.escape(" ".join(title.split()), quote=False)
-                title = re.sub(r"([\\\[\]`*_~])", lambda match: chr(92) + match.group(0), title)
-                candidates.append((score, created, identity, title, state))
+            candidate = _youtrack_candidate(raw, _youtrack_identity(raw, seen))
+            if candidate is not None:
+                candidates.append(candidate)
         if len(batch) < YOUTRACK_PAGE_SIZE:
             break
     else:
@@ -596,11 +622,38 @@ def _youtrack_notable_report() -> list[str]:
     if not candidates:
         return []
     _, created, identity, title, state = max(candidates)
-    return [
+    return [(
         f"- **Issue · YouTrack · {state}** · "
         f"[JetBrains {identity}: {title}]({YOUTRACK_ORIGIN}/issue/{identity})"
         f" — {created.date().isoformat()}"
-    ]
+    )]
+
+
+def _verified_fix_event(
+    event: dict[str, Any], repo: str, closed: str, closing: re.Pattern[str]
+) -> dict[str, Any] | None:
+    if event.get("event") != "cross-referenced":
+        return None
+    source = (event.get("source") or {}).get("issue") or {}
+    if str(source.get("repository_url") or "").lower() != f"{GITHUB_API}/repos/{repo}".lower():
+        return None
+    pr = source.get("pull_request") or {}
+    merged = str(pr.get("merged_at") or "")
+    pr_number = source.get("number")
+    if (
+        not iso_date(merged)
+        or datetime.fromisoformat(merged.replace("Z", "+00:00"))
+        > datetime.fromisoformat(closed.replace("Z", "+00:00"))
+        or not isinstance(pr_number, int)
+        or pr_number <= 0
+        or not closing.search(str(source.get("body") or ""))
+    ):
+        return None
+    return {
+        "number": pr_number,
+        "url": f"https://github.com/{repo}/pull/{pr_number}",
+        "merged_at": merged,
+    }
 
 
 def _verified_issue_fix(raw: dict[str, Any], item: dict[str, Any]) -> dict[str, Any] | None:
@@ -630,28 +683,9 @@ def _verified_issue_fix(raw: dict[str, Any], item: dict[str, Any]) -> dict[str, 
         if not isinstance(events, list):
             raise RuntimeError("GitHub issue timeline was incomplete")
         for event in events:
-            if event.get("event") != "cross-referenced":
-                continue
-            source = (event.get("source") or {}).get("issue") or {}
-            if str(source.get("repository_url") or "").lower() != f"{GITHUB_API}/repos/{repo}".lower():
-                continue
-            pr = source.get("pull_request") or {}
-            merged = str(pr.get("merged_at") or "")
-            pr_number = source.get("number")
-            if (
-                not iso_date(merged)
-                or datetime.fromisoformat(merged.replace("Z", "+00:00"))
-                > datetime.fromisoformat(closed.replace("Z", "+00:00"))
-                or not isinstance(pr_number, int)
-                or pr_number <= 0
-                or not closing.search(str(source.get("body") or ""))
-            ):
-                continue
-            fixes[pr_number] = {
-                "number": pr_number,
-                "url": f"https://github.com/{repo}/pull/{pr_number}",
-                "merged_at": merged,
-            }
+            fix = _verified_fix_event(event, repo, closed, closing)
+            if fix is not None:
+                fixes[fix["number"]] = fix
         if len(events) < 100:
             break
     else:

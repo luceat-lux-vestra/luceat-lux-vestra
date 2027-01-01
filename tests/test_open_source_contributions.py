@@ -1054,11 +1054,12 @@ class YouTrackReportTest(unittest.TestCase):
     def test_incorrect_public_author_and_malformed_classification_fail(self):
         for raw in (youtrack_issue(reporter="another"), {**youtrack_issue(), "customFields": []},
                     {**youtrack_issue(), "created": True}, {**youtrack_issue(), "idReadable": "TEST-1/unsafe"}):
-            with self.subTest(raw=raw["idReadable"]), patch.object(
-                subject, "request_bytes", return_value=json.dumps([raw]).encode()
+            with (
+                self.subTest(raw=raw["idReadable"]),
+                patch.object(subject, "request_bytes", return_value=json.dumps([raw]).encode()),
+                self.assertRaises(RuntimeError),
             ):
-                with self.assertRaises(RuntimeError):
-                    subject._youtrack_notable_report()
+                subject._youtrack_notable_report()
 
     def test_paginated_reports_select_global_best_and_detect_repeat(self):
         top = youtrack_issue(1, created=1798300000000)
@@ -1069,18 +1070,21 @@ class YouTrackReportTest(unittest.TestCase):
             self.assertIn("TEST-2", subject._youtrack_notable_report()[0])
         self.assertEqual([urllib.parse.parse_qs(urllib.parse.urlparse(c.args[0]).query)["$skip"]
                           for c in calls.call_args_list], [["0"], ["1"], ["2"]])
-        with patch.object(subject, "YOUTRACK_PAGE_SIZE", 1), patch.object(
-            subject, "request_bytes", return_value=json.dumps([top]).encode()
+        with (
+            patch.object(subject, "YOUTRACK_PAGE_SIZE", 1),
+            patch.object(subject, "request_bytes", return_value=json.dumps([top]).encode()),
+            self.assertRaises(RuntimeError),
         ):
-            with self.assertRaises(RuntimeError):
-                subject._youtrack_notable_report()
+            subject._youtrack_notable_report()
 
     def test_page_limit_fails_instead_of_using_partial_population(self):
-        with patch.object(subject, "YOUTRACK_PAGE_SIZE", 1), patch.object(subject, "YOUTRACK_PAGE_LIMIT", 2), patch.object(
-            subject, "request_bytes", side_effect=[json.dumps([youtrack_issue(n)]).encode() for n in (1, 2)]
+        with (
+            patch.object(subject, "YOUTRACK_PAGE_SIZE", 1),
+            patch.object(subject, "YOUTRACK_PAGE_LIMIT", 2),
+            patch.object(subject, "request_bytes", side_effect=[json.dumps([youtrack_issue(n)]).encode() for n in (1, 2)]),
+            self.assertRaises(RuntimeError),
         ):
-            with self.assertRaises(RuntimeError):
-                subject._youtrack_notable_report()
+            subject._youtrack_notable_report()
 
     def test_extra_slot_retains_existing_github_reports_and_github_keys(self):
         reports = [issue("public/project", n) for n in range(1, 5)]
