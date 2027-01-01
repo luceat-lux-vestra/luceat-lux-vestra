@@ -160,18 +160,20 @@ class PreflightTests(unittest.TestCase):
             refresh.changed_pr_paths(original)
 
 
-class _GitHubCLIUnitTest(unittest.TestCase):
-    """Isolate mocked GitHub CLI requests from the machine's installed programs."""
+def mock_gh_cli(test_case: unittest.TestCase) -> None:
+    """Provide a deterministic CLI path to a test case and restore the resolver afterward."""
+    resolver = patch.object(refresh.shutil, "which", return_value="/usr/bin/gh")
+    resolver.start()
+    test_case.addCleanup(resolver.stop)
+
+
+class PatScopeTests(unittest.TestCase):
+    """Verify that only the fixed GitHub identity and creation calls receive the PAT."""
 
     def setUp(self):
-        """Supply a deterministic absolute CLI path while preserving resolver tests."""
-        resolver = patch.object(refresh.shutil, "which", return_value="/usr/bin/gh")
-        resolver.start()
-        self.addCleanup(resolver.stop)
+        """Keep identity and authorization tests independent of the installed CLI."""
+        mock_gh_cli(self)
 
-
-class PatScopeTests(_GitHubCLIUnitTest):
-    """Verify that only the fixed GitHub identity and creation calls receive the PAT."""
     def test_executable_path_rejects_relative_or_missing_command(self):
         """Reject relative PATH resolutions before a subprocess can receive credentials."""
         for candidate in (None, "local/gh", "./gh"):
@@ -286,8 +288,13 @@ class PatScopeTests(_GitHubCLIUnitTest):
             self.assertNotIn(DUMMY_CLASSIC_PAT, post.call_args.args[0])
 
 
-class PrCreationReceiptTests(_GitHubCLIUnitTest):
+class PrCreationReceiptTests(unittest.TestCase):
     """Classify successful, explicitly rejected and uncertain HTTP receipts."""
+
+    def setUp(self):
+        """Keep receipt parsing tests independent of the installed CLI."""
+        mock_gh_cli(self)
+
     @staticmethod
     def response(status, body=b"{}"):
         # Actual gh api --include format: status LF, headers CRLF.
