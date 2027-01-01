@@ -1011,12 +1011,14 @@ def youtrack_issue(number=1, *, state="Open", kind="Bug", reporter="reporter",
 
 
 class YouTrackReportTest(unittest.TestCase):
+    """Exercise public-only report selection without any live credential or network."""
     def setUp(self):
         self.reporter = patch.object(subject, "YOUTRACK_REPORTER", "reporter")
         self.reporter.start()
         self.addCleanup(self.reporter.stop)
 
     def test_public_anonymous_ranking_and_exclusion(self):
+        """Rank eligible guides and render literal titles without restricted records."""
         old = youtrack_issue(1, created=1798300000000)
         new = youtrack_issue(2, title="[code] <img> *text*")
         short = youtrack_issue(3, title="Short report")
@@ -1042,17 +1044,20 @@ class YouTrackReportTest(unittest.TestCase):
         self.assertEqual(call.call_args.kwargs, {"accept": "application/json", "authenticated": False})
 
     def test_disabled_source_does_not_make_network_calls(self):
+        """Keep the optional source entirely inert when no reporter is configured."""
         with patch.object(subject, "YOUTRACK_REPORTER", ""), patch.object(subject, "request_bytes") as call:
             self.assertEqual(subject._youtrack_notable_report(), [])
         call.assert_not_called()
 
     def test_missing_visibility_never_publishes(self):
+        """Missing visibility must never be treated as proof of public access."""
         raw = youtrack_issue()
         del raw["visibility"]
         with patch.object(subject, "request_bytes", return_value=json.dumps([raw]).encode()):
             self.assertEqual(subject._youtrack_notable_report(), [])
 
     def test_incorrect_public_author_and_malformed_classification_fail(self):
+        """Reject public rows with malformed identity, metadata, or creation time."""
         for raw in (youtrack_issue(reporter="another"), {**youtrack_issue(), "customFields": []},
                     {**youtrack_issue(), "created": True}, {**youtrack_issue(), "idReadable": "TEST-1/unsafe"}):
             with (
@@ -1063,6 +1068,7 @@ class YouTrackReportTest(unittest.TestCase):
                 subject._youtrack_notable_report()
 
     def test_paginated_reports_select_global_best_and_detect_repeat(self):
+        """Rank across all bounded pages and reject repeated public issue identities."""
         top = youtrack_issue(1, created=1798300000000)
         next_row = youtrack_issue(2)
         with patch.object(subject, "YOUTRACK_PAGE_SIZE", 1), patch.object(
@@ -1079,6 +1085,7 @@ class YouTrackReportTest(unittest.TestCase):
             subject._youtrack_notable_report()
 
     def test_page_limit_fails_instead_of_using_partial_population(self):
+        """Refuse a partial ranking when the provider exceeds the page budget."""
         with (
             patch.object(subject, "YOUTRACK_PAGE_SIZE", 1),
             patch.object(subject, "YOUTRACK_PAGE_LIMIT", 2),
@@ -1088,6 +1095,7 @@ class YouTrackReportTest(unittest.TestCase):
             subject._youtrack_notable_report()
 
     def test_extra_slot_retains_existing_github_reports_and_github_keys(self):
+        """The additional report lane must not displace or relabel GitHub evidence."""
         reports = [issue("public/project", n) for n in range(1, 5)]
         for report in reports:
             report["body"] = youtrack_issue()["description"]
@@ -1102,6 +1110,7 @@ class YouTrackReportTest(unittest.TestCase):
         self.assertIn("YouTrack", lines[-1])
 
     def test_upstream_failure_leaves_readme_whole(self):
+        """An upstream failure must preserve all previously qualified README sections."""
         readme = "\n".join(f"{start}\n- previous {section}\n{end}"
                            for section, (start, end) in subject.SECTIONS.items())
         api, _ = mock_api()
