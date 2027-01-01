@@ -36,19 +36,23 @@ MAX_PAGES = 30  # GitHub's pull-request files endpoint returns at most 3000.
 
 
 def require(condition, message):
+    """Abort the refresh when an expected safety invariant is false."""
     if not condition:
         raise RuntimeError(message)
 
 
 def git(*args):
+    """Run a Git command and return its raw stdout bytes for exact comparison."""
     return subprocess.check_output(["git", *args])
 
 
 def run(*args):
+    """Execute a command and propagate any nonzero exit status."""
     subprocess.run(args, check=True)
 
 
 def api(path, *args):
+    """Read a GitHub REST response through the workflow CLI and decode its JSON."""
     result = subprocess.check_output(["gh", "api", path, *args])
     return json.loads(result)
 
@@ -66,6 +70,7 @@ def paginated(path):
 
 
 def current_main():
+    """Read and validate the current main branch commit identity."""
     result = api(f"repos/{REPOSITORY}/git/ref/heads/main")
     require(result.get("ref") == BASE_REF, "Invalid main ref response")
     sha = result.get("object", {}).get("sha")
@@ -101,6 +106,7 @@ def pr_shape(pr):
 
 
 def changed_pr_paths(pr):
+    """Inventory added, modified and renamed PR paths under a stable open-head fence."""
     number = pr["number"]
     # Inspect all changed names, including rename sources, before any write.
     seen = set()
@@ -196,6 +202,7 @@ def readme_skeleton(data):
 def validate_generated_svg(path):
     # The SVG is generated locally from escaped templates, not fetched XML.
     # Bound and validate the parser input anyway, without permitting DTDs.
+    """Bound and validate locally generated UTF-8 SVG data before publication."""
     with Path(path).open("rb") as stream:
         data = stream.read(MAX_SVG_BYTES + 1)
     require(len(data) <= MAX_SVG_BYTES, "Generated SVG exceeds size limit")
@@ -205,6 +212,7 @@ def validate_generated_svg(path):
 
 
 def changed_generated_files():
+    """Require generated-only regular file changes and preserve unmanaged README content."""
     raw = git("status", "--porcelain=v1", "-z", "--untracked-files=all")
     require(not git("diff", "--summary"), "Unexpected file mode or type change")
     paths = set()
@@ -235,6 +243,7 @@ class PrCreationRejected(RuntimeError):
 def http_response(output):
     # gh api --include prints the status line with LF but headers with CRLF.
     # Parse the status separately, then require a consistent header block.
+    """Extract a qualified status and JSON body from the CLI HTTP receipt; fail on ambiguity."""
     status_line, status_end, rest = output.partition(b"\n")
     if status_line.endswith(b"\r"):
         status_line = status_line[:-1]
@@ -266,10 +275,13 @@ def http_response(output):
 
 
 def strict_json(body):
+    """Decode UTF-8 JSON while rejecting duplicate keys and nonstandard constants."""
     def reject_constant(_value):
+        """Reject nonstandard numeric constants rather than accepting ambiguous provider data."""
         raise ValueError("Nonstandard JSON constant")
 
     def unique_object(pairs):
+        """Build one JSON object while rejecting duplicate field names."""
         result = {}
         for key, value in pairs:
             if key in result:
@@ -282,6 +294,7 @@ def strict_json(body):
 
 def require_pat(token):
     # Format is only a sanity check, not a claim about actual token permissions.
+    """Check the configured publication token format without claiming that its permissions are valid."""
     require(
         any(token.startswith(prefix) and len(token) > len(prefix) for prefix in ("github_pat_", "ghp_"))
         and not any(c.isspace() for c in token),
@@ -290,6 +303,7 @@ def require_pat(token):
 
 
 def pat_environment(token):
+    """Provide the PAT only to the fixed identity and PR subprocesses."""
     require_pat(token)
     env = os.environ.copy()
     # Only the fixed GitHub identity/PR commands receive the PAT. Git, the
@@ -301,6 +315,7 @@ def pat_environment(token):
 
 
 def verify_pat_owner(token):
+    """Verify that the publication token belongs to the configured profile owner."""
     try:
         login = subprocess.check_output(
             ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
@@ -312,6 +327,7 @@ def verify_pat_owner(token):
 
 
 def create_profile_pr(branch, token):
+    """Open the one managed PR and distinguish explicit rejection from an uncertain creation outcome."""
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     try:
         output = subprocess.check_output(
@@ -338,6 +354,7 @@ def create_profile_pr(branch, token):
 
 
 def cleanup_rejected_branch(branch, head):
+    """Remove only this run’s exact orphaned ref after a complete PR-absence check."""
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     require(re.fullmatch(r"[0-9a-f]{40}", head), "Invalid generated head")
     query = urlencode({"state": "all", "head": f"{OWNER}:{branch}"})
@@ -358,6 +375,7 @@ def cleanup_rejected_branch(branch, head):
 def generated_digest(base, paths, ref=None):
     # Bind the exact base and every generated path/byte, across step boundary,
     # then rebind the index and actual commit before any remote push.
+    """Bind the base commit and sorted generated path byte digests to a preparation receipt."""
     records = []
     for path in sorted(paths):
         data = Path(path).read_bytes() if ref is None else git("show", f"{ref}:{path}")
@@ -367,6 +385,7 @@ def generated_digest(base, paths, ref=None):
 
 
 def publish(base, paths, branch, token, expected_digest):
+    """Verify the staged and committed generation receipt and open an ordinary reviewable PR."""
     require(BRANCH_PATTERN.fullmatch(branch), "Invalid managed branch")
     require(paths and "README.md" in paths and set(paths) <= GENERATED, "Invalid substantive publication paths")
     # Create a fresh branch only; never modify main or an existing review HEAD.
@@ -418,6 +437,7 @@ def publish(base, paths, branch, token, expected_digest):
 
 
 def hosted_context():
+    """Bind the trusted workflow event, checkout commit and unique managed branch."""
     require(os.environ.get("GITHUB_REPOSITORY") == REPOSITORY, "Unexpected repository")
     require(os.environ.get("GITHUB_REF") == BASE_REF, "Refresh only from main")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
@@ -430,6 +450,7 @@ def hosted_context():
 
 
 def write_prepare_output(digest=None):
+    """Emit the publication decision and optional verified digest for the next workflow step."""
     destination = os.environ.get("GITHUB_OUTPUT")
     require(destination, "Missing workflow output path")
     with Path(destination).open("a", encoding="utf-8") as output:
@@ -442,6 +463,7 @@ def write_prepare_output(digest=None):
 def prepare():
     # This step is never supplied the PAT. Do not run generators if it is
     # accidentally present; the separate publication step injects it later.
+    """Generate and inspect profile changes without the publication token; defer on overlap or no substantive change."""
     require(PAT_SECRET not in os.environ, "PR token must not be present during generation")
     base, _branch = hosted_context()
     require(not git("status", "--porcelain=v1", "-z", "--untracked-files=all"), "Dirty checkout")
@@ -469,6 +491,7 @@ def prepare():
 def publish_prepared():
     # This step does not run generators. The explicit identity/PR commands
     # receive the PAT via separate child environments; ordinary commands do not.
+    """Revalidate the preparation receipt and owner token before publishing the managed branch."""
     token = os.environ.pop(PAT_SECRET, "")
     require_pat(token)
     base, branch = hosted_context()

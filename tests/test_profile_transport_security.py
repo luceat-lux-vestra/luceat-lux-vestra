@@ -1,4 +1,6 @@
 """Security and compatibility tests for public profile refresh transport and RSS."""
+import base64
+import json
 from email.message import Message
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -9,6 +11,8 @@ from scripts import update_profile as profile
 
 
 class ProfileTransportSecurityTest(TestCase):
+    """Exercise credential scoping, redirect validation and transport bounds."""
+
     def test_reject_non_https_and_credentialed_urls_before_opening(self):
         """Reject unsafe schemes, missing hosts, credentials and nondefault ports."""
         urls = (
@@ -96,6 +100,8 @@ class ProfileTransportSecurityTest(TestCase):
 
 
 class PublicRSSSecurityTest(TestCase):
+    """Exercise safe RSS projection, including adversarial XML inputs."""
+
     def test_ordinary_feed_preserves_text_namespaces_and_cdata(self):
         """Parse normal RSS with namespace declarations and XML predefined entities."""
         data = b"""<?xml version="1.0" encoding="UTF-8"?>
@@ -107,10 +113,29 @@ class PublicRSSSecurityTest(TestCase):
         for encoded in (data, data.decode("utf-8").replace("UTF-8", "UTF-16").encode("utf-16")):
             with self.subTest(encoding=encoded[:2]):
                 parsed = profile._parse_public_rss(encoded)
-                self.assertEqual(parsed.findall(".//item")[0].findtext("title"), "Notes & Tests")
-                self.assertEqual(parsed.findtext(".//{http://purl.org/dc/elements/1.1/}creator"), "Author")
-                self.assertEqual(parsed.findtext(".//item/link"), "https://blog.ox0.uk/notes/")
-                self.assertEqual(parsed.findtext(".//item/description"), "Plain DOCTYPE text")
+                self.assertEqual(parsed[0]["title"], "Notes & Tests")
+                self.assertEqual(parsed[0]["http://purl.org/dc/elements/1.1/}creator"], "Author")
+                self.assertEqual(parsed[0]["link"], "https://blog.ox0.uk/notes/")
+                self.assertEqual(parsed[0]["description"], "Plain DOCTYPE text")
+
+    def test_projection_preserves_first_direct_field_and_document_order(self):
+        """Do not confuse nested metadata or namespaced titles with RSS fields."""
+        xml = b"""<rss xmlns:other="urn:test"><channel>
+        <item><other:title>Ignored</other:title><title>A<em>B</em>C</title>
+        <title>Duplicate</title><description><title>Nested</title></description>
+        <item><title>Nested item</title></item></item>
+        <item><title/><title>Ignored duplicate</title><link>second</link></item>
+        </channel></rss>"""
+        items = profile._parse_public_rss(xml)
+        self.assertEqual([item.get("title") for item in items], ["A", "Nested item", ""])
+        self.assertEqual(items[0]["urn:test}title"], "Ignored")
+        self.assertEqual(items[2]["link"], "second")
+
+    def test_reject_excessive_nesting(self):
+        """Abort before allocating an unbounded number of active parser frames."""
+        xml = b"<a>" * 257 + b"</a>" * 257
+        with self.assertRaisesRegex(RuntimeError, "nesting limit"):
+            profile._parse_public_rss(xml)
 
     def test_reject_dtd_and_entities_in_utf8_and_utf16(self):
         """Reject declarations before expansion, independent of the input encoding."""
@@ -139,3 +164,26 @@ class PublicRSSSecurityTest(TestCase):
             profile._parse_public_rss(b"<rss/>")
         with self.assertRaises(ExpatError):
             profile._parse_public_rss(b"<rss><item></rss>")
+
+
+class UpstreamTypeValidationTest(TestCase):
+    """Reject malformed upstream payloads without creating partial profile data."""
+
+    def test_article_manifest_variant_types_are_rejected(self):
+        """An absent variant list or non-object variant is not a valid manifest."""
+        for manifest in ({"variants": None}, {"variants": [None]}):
+            payload = base64.b64encode(json.dumps(manifest).encode("utf-8")).decode("ascii")
+            with (
+                self.subTest(manifest=manifest),
+                patch.object(profile, "public_github_json", return_value={"encoding": "base64", "content": payload}),
+                self.assertRaises(TypeError),
+            ):
+                list(profile._article_variants("invalid"))
+
+    def test_collaboration_detail_type_is_rejected(self):
+        """Do not treat a malformed response as an empty activity history."""
+        with (
+            patch.object(profile, "github_json", return_value={"message": "invalid"}),
+            self.assertRaises(TypeError),
+        ):
+            profile._verified_endpoint_activity("/repos/example/project/issues/1/comments", "commented")

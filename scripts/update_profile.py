@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Refresh public profile sections and locally rendered GitHub metrics; retain the last verified snapshot on failure."""
 from __future__ import annotations
 
 import base64
@@ -11,11 +12,10 @@ import sys
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field as dataclass_field
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, NoReturn
-from xml.etree.ElementTree import Element, TreeBuilder
 from xml.parsers import expat
 
 USER = os.environ.get("GITHUB_USER", "luceat-lux-vestra")
@@ -100,6 +100,7 @@ def request_bytes(
 
 
 def github_json(path: str, params: dict[str, str | int] | None = None) -> Any:
+    """Decode a GitHub REST response using the configured API credential."""
     url = f"{GITHUB_API}{path}"
     if params:
         url += "?" + urllib.parse.urlencode(params)
@@ -107,6 +108,7 @@ def github_json(path: str, params: dict[str, str | int] | None = None) -> Any:
 
 
 def public_github_json(path: str, params: dict[str, str | int] | None = None) -> Any:
+    """Fetch public REST data without including the GitHub credential."""
     url = f"{GITHUB_API}{path}"
     if params:
         url += "?" + urllib.parse.urlencode(params)
@@ -114,6 +116,7 @@ def public_github_json(path: str, params: dict[str, str | int] | None = None) ->
 
 
 def github_graphql(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+    """Read authenticated GraphQL metrics and reject provider-reported errors."""
     if not TOKEN:
         raise RuntimeError("GITHUB_TOKEN is required for GraphQL profile metrics")
     payload = json.dumps({"query": query, "variables": variables}).encode("utf-8")
@@ -124,12 +127,14 @@ def github_graphql(query: str, variables: dict[str, Any]) -> dict[str, Any]:
 
 
 def markdown_text(value: str) -> str:
+    """Normalize visible provider text and escape Markdown link-label brackets."""
     value = html.unescape(value or "").replace("\n", " ").strip()
     value = re.sub(r"\s+", " ", value)
     return value.replace("[", "\\[").replace("]", "\\]")
 
 
 def iso_date(value: str | None) -> str:
+    """Normalize a timestamp to its UTC date; return empty text for missing or invalid input."""
     if not value:
         return ""
     try:
@@ -139,6 +144,7 @@ def iso_date(value: str | None) -> str:
 
 
 def update_section(readme: str, section: str, lines: list[str]) -> str:
+    """Replace only the first matching managed README region; require both boundary markers."""
     start, end = SECTIONS[section]
     if start not in readme or end not in readme:
         raise RuntimeError(f"README markers missing for {section}")
@@ -162,10 +168,10 @@ def _article_variants(name: str) -> Iterator[tuple[str, str]]:
         raise RuntimeError(f"invalid Article manifest JSON: {name}") from exc
     variants = manifest.get("variants")
     if not isinstance(variants, list):
-        raise RuntimeError(f"Article manifest variants are missing: {name}")
+        raise TypeError(f"Article manifest variants are missing: {name}")
     for variant in variants:
         if not isinstance(variant, dict):
-            raise RuntimeError(f"Article manifest variant is malformed: {name}")
+            raise TypeError(f"Article manifest variant is malformed: {name}")
         locale = str(variant.get("locale") or "").strip()
         slug = str(variant.get("slug") or "").strip()
         if not locale or not slug:
@@ -200,13 +206,9 @@ def article_locale_slugs() -> dict[str, str]:
 
 
 def feed_entry_slug(link: str) -> str:
+    """Extract and URL-decode the final path segment for canonical article lookup."""
     path = urllib.parse.urlparse(link).path.rstrip("/")
     return urllib.parse.unquote(path.rsplit("/", 1)[-1]) if path else ""
-
-
-def _xml_name(name: str) -> str:
-    """Convert Expat's namespace separator to ElementTree's Clark notation."""
-    return "{" + name if "}" in name else name
 
 
 def _reject_xml_declaration(*_args: object) -> NoReturn:
@@ -214,39 +216,82 @@ def _reject_xml_declaration(*_args: object) -> NoReturn:
     raise RuntimeError("RSS XML must not contain DTDs or entity declarations")
 
 
-def _parse_public_rss(data: bytes) -> Element:
-    """Parse bounded RSS without DTDs or custom entities, including UTF-16 input."""
+@dataclass
+class _RSSFrame:
+    """Track one open tag and, for direct item fields, its initial text."""
+
+    name: str
+    item: dict[str, str] | None = None
+    text: list[str] | None = None
+    child_started: bool = False
+
+
+class _RSSProjection:
+    """Project RSS item fields directly without constructing an XML tree."""
+
+    def __init__(self) -> None:
+        """Initialize an empty ordered RSS projection and parser frame stack."""
+        self.stack: list[_RSSFrame] = []
+        self.items: list[dict[str, str]] = []
+
+    def start(self, name: str, _attrs: dict[str, str]) -> None:
+        """Collect unqualified descendant items in document order."""
+        if len(self.stack) >= 256:
+            raise RuntimeError("RSS XML exceeds the nesting limit")
+        parent = self.stack[-1] if self.stack else None
+        frame = _RSSFrame(name)
+        if parent is not None:
+            parent.child_started = True
+            if name == "item":
+                frame.item = {}
+                self.items.append(frame.item)
+            if parent.item is not None and name not in parent.item:
+                frame.text = []
+        self.stack.append(frame)
+
+    def characters(self, data: str) -> None:
+        """Capture only initial direct text, matching RSS field text semantics."""
+        if self.stack:
+            frame = self.stack[-1]
+            if frame.text is not None and not frame.child_started:
+                frame.text.append(data)
+
+    def end(self, _name: str) -> None:
+        """Retain the first direct field occurrence, including empty fields."""
+        frame = self.stack.pop()
+        if frame.text is not None:
+            parent = self.stack[-1]
+            if parent.item is not None:
+                parent.item[frame.name] = "".join(frame.text)
+
+
+def _parse_public_rss(data: bytes) -> list[dict[str, str]]:
+    """Parse bounded RSS using Expat; reject DTDs and custom entities in any encoding."""
     if len(data) > MAX_RSS_BYTES:
         raise RuntimeError("RSS XML exceeds the size limit")
-    builder = TreeBuilder()
+    projection = _RSSProjection()
     parser = expat.ParserCreate(namespace_separator="}")
-
-    def start(name: str, attrs: dict[str, str]) -> None:
-        builder.start(_xml_name(name), {_xml_name(key): value for key, value in attrs.items()})
-
-    def end(name: str) -> None:
-        builder.end(_xml_name(name))
-
-    parser.StartElementHandler = start
-    parser.EndElementHandler = end
-    parser.CharacterDataHandler = builder.data
+    parser.StartElementHandler = projection.start
+    parser.EndElementHandler = projection.end
+    parser.CharacterDataHandler = projection.characters
     parser.StartDoctypeDeclHandler = _reject_xml_declaration
     parser.EntityDeclHandler = _reject_xml_declaration
     parser.ExternalEntityRefHandler = _reject_xml_declaration
     parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
     parser.Parse(data, True)
-    return builder.close()
+    return projection.items
 
 
 def latest_writing() -> list[str]:
+    """Rank the five newest English articles using canonical locale manifests before title heuristics."""
     locale_by_slug = article_locale_slugs()
     data = request_bytes(BLOG_FEED, accept="application/rss+xml, application/xml;q=0.9, */*;q=0.8")
-    root = _parse_public_rss(data)
+    items = _parse_public_rss(data)
     posts: list[tuple[datetime, str, str]] = []
-    for item in root.findall(".//item"):
-        title = (item.findtext("title") or "").strip()
-        link = (item.findtext("link") or "").strip()
-        published = (item.findtext("pubDate") or "").strip()
+    for item in items:
+        title = item.get("title", "").strip()
+        link = item.get("link", "").strip()
+        published = item.get("pubDate", "").strip()
         if not title or not link:
             continue
         slug = feed_entry_slug(link)
@@ -284,7 +329,7 @@ PUBLIC_ISSUE_SEARCH_LIMIT = 6
 class _PublicIssueSearchState:
     """Per-process budget and qualified anonymous query populations."""
 
-    queries: set[tuple[tuple[str, str | int], ...]] = field(default_factory=set)
+    queries: set[tuple[tuple[str, str | int], ...]] = dataclass_field(default_factory=set)
     requests: int = 0
     failed: bool = False
 
@@ -399,6 +444,7 @@ def _public_issue_params(params: dict[str, str | int]) -> dict[str, str | int]:
 
 
 def _public_issue_page(params: dict[str, str | int], *, authored: bool) -> tuple[int, list[dict[str, Any]]]:
+    """Consume one bounded anonymous issue-search request; latch a failed response for the process."""
     if _public_issue_state.failed or _public_issue_state.requests >= PUBLIC_ISSUE_SEARCH_LIMIT:
         raise RuntimeError("Public issue search fallback unavailable or budget exhausted")
     public_params = _public_issue_params(params)
@@ -415,6 +461,7 @@ def _public_issue_page(params: dict[str, str | int], *, authored: bool) -> tuple
 
 def _search_page(kind: str, params: dict[str, str | int], *, authored: bool) -> tuple[int, list[dict[str, Any]]]:
     # A qualified fallback population keeps a single transport across pages.
+    """Validate native search rows or use a qualified anonymous issue population without mixing pages."""
     identity = tuple(sorted((key, value) for key, value in params.items() if key != "page"))
     if kind == "issue" and identity in _public_issue_state.queries:
         return _public_issue_page(params, authored=authored)
@@ -434,6 +481,7 @@ def _search_page(kind: str, params: dict[str, str | int], *, authored: bool) -> 
 
 
 def _external_thread(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize an external GitHub issue or PR into a candidate with canonical identity."""
     repository_url = str(item.get("repository_url") or "")
     if "/repos/" not in repository_url:
         return None
@@ -485,7 +533,7 @@ def _verified_endpoint_activity(path: str, note: str) -> str:
     for page in range(1, COLLABORATION_PAGE_LIMIT + 1):
         batch = github_json(path, {"per_page": 100, "page": page})
         if not isinstance(batch, list):
-            raise RuntimeError(f"GitHub collaboration detail is not a list: {path}")
+            raise TypeError(f"GitHub collaboration detail is not a list: {path}")
         for record in batch:
             timestamp = _owner_activity_timestamp(record, note)
             if timestamp:
@@ -954,6 +1002,7 @@ def notable_external_contributions() -> tuple[list[str], set[tuple[str, int]]]:
 
 
 def _recent_cutoff() -> datetime:
+    """Return the UTC lower bound of the rolling contribution window."""
     return datetime.now(timezone.utc) - timedelta(days=RECENT_CONTRIBUTION_DAYS)
 
 
@@ -971,10 +1020,12 @@ def _activity_timestamp(timestamp: object) -> datetime:
 
 
 def _is_recent(timestamp: str, cutoff: datetime) -> bool:
+    """Compare a verified activity timestamp to the inclusive rolling cutoff."""
     return _activity_timestamp(timestamp) >= cutoff
 
 
 def _record_owner_activity(item: dict[str, Any], when: str, notes: set[str]) -> None:
+    """Merge owner activity types and retain the most recent verified activity time."""
     item["notes"].update(notes)
     item["updated_at"] = max(
         _activity_timestamp(item["updated_at"]),
@@ -985,6 +1036,7 @@ def _record_owner_activity(item: dict[str, Any], when: str, notes: set[str]) -> 
 def _verify_authored_activity(item: dict[str, Any]) -> None:
     # Reuse the bounded thread-detail verifier; an actor's own comment or
     # review must actually exist, not merely a recent general thread update.
+    """Request the issue or PR channels needed to confirm a newer owner action."""
     channels = ("commented", "reviewed") if item["kind"] == "PR" else ("commented",)
     for channel in channels:
         verified = _verified_user_activity(item["repo"], item["number"], channel=channel)
@@ -1111,6 +1163,7 @@ def external_contributions(
 
 
 def owned_public_repo_stats() -> tuple[int, int]:
+    """Count owned non-fork public repositories and sum their reported stars."""
     repo_count = 0
     stars = 0
     page = 1
@@ -1132,6 +1185,7 @@ def owned_public_repo_stats() -> tuple[int, int]:
 def search_total(query: str) -> int:
     # Provider totals are sampled, not independently enumerated; reject
     # contradictory item types/counts rather than publish an unqualified total.
+    """Return a provider total only for a verified public authored issue or PR query."""
     kinds = [term[3:] for term in query.split() if term in ("is:pr", "is:issue")]
     if len(kinds) != 1 or f"author:{USER}" not in query.split() or "is:public" not in query.split():
         raise RuntimeError("GitHub metric search scope is invalid")
@@ -1140,6 +1194,7 @@ def search_total(query: str) -> int:
 
 
 def contribution_calendar() -> tuple[int, list[dict[str, Any]], str, str]:
+    """Read the authenticated GraphQL calendar for the last 365 UTC dates."""
     now = datetime.now(timezone.utc)
     start = now - timedelta(days=364)
     query = """
@@ -1171,15 +1226,18 @@ def contribution_calendar() -> tuple[int, list[dict[str, Any]], str, str]:
 
 
 def xml_escape(value: str) -> str:
+    """Escape provider text for XML text and attribute contexts."""
     return html.escape(str(value), quote=True)
 
 
 def write_text(path: Path, content: str) -> None:
+    """Create parent directories and write a generated asset as UTF-8."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
 
 
 def stats_svg(metrics: list[tuple[str, str]], *, dark: bool) -> str:
+    """Render the existing statistics card layout with the selected light or dark palette."""
     bg = "#0d1117" if dark else "#ffffff"
     border = "#30363d" if dark else "#d0d7de"
     title = "#f0f6fc" if dark else "#1f2328"
@@ -1279,6 +1337,7 @@ def heatmap_svg(total: int, days: list[dict[str, Any]], start_date: str, end_dat
 
 
 def generate_github_assets() -> None:
+    """Regenerate light and dark statistics and contribution SVGs from verified public metrics."""
     repos, stars = owned_public_repo_stats()
     prs = search_total(f"author:{USER} is:pr is:public")
     issues = search_total(f"author:{USER} is:issue is:public")
@@ -1328,6 +1387,7 @@ def _github_notable_lines(lines: list[str]) -> list[str]:
 
 
 def _reject_empty_regression(readme: str, section: str, lines: list[str]) -> None:
+    """Prevent unexpectedly empty GitHub data from deleting previously verified README entries."""
     empty = {"notable": EMPTY_NOTABLE, "contrib": EMPTY_RECENT}.get(section)
     if empty is None:
         return
@@ -1347,6 +1407,7 @@ def _reject_empty_regression(readme: str, section: str, lines: list[str]) -> Non
 
 
 def main() -> int:
+    """Collect managed sections and assets; leave the prior README unchanged on any verification error."""
     readme = README_PATH.read_text(encoding="utf-8")
     updated = readme
     failures: list[str] = []

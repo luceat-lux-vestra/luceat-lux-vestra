@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Keep Selected Work repository links current by verifying stable GitHub repository IDs."""
 from __future__ import annotations
 
 import json
@@ -37,6 +38,7 @@ class TemporaryGitHubError(RuntimeError):
 
 
 def request_repo(repo_id: int) -> dict[str, Any]:
+    """Fetch metadata for a numeric GitHub repository ID and classify temporary upstream failures."""
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/vnd.github+json",
@@ -65,6 +67,7 @@ def request_repo(repo_id: int) -> dict[str, Any]:
 
 
 def resolve_repo_url(repo_id: int) -> str:
+    """Resolve a repository ID only to a public repository owned by the configured account."""
     repo = request_repo(repo_id)
     owner = (repo.get("owner") or {}).get("login", "")
     if owner.lower() != USER.lower():
@@ -80,6 +83,7 @@ def resolve_repo_url(repo_id: int) -> str:
 
 
 def selected_work_bounds(readme: str) -> tuple[int, int]:
+    """Find the unique managed Selected Work region and reject ambiguous markers."""
     if readme.count(START_MARKER) != 1 or readme.count(END_MARKER) != 1:
         raise RuntimeError("README must contain exactly one selected-work marker pair")
     start = readme.index(START_MARKER) + len(START_MARKER)
@@ -88,6 +92,7 @@ def selected_work_bounds(readme: str) -> tuple[int, int]:
 
 
 def collect_repo_ids(block: str) -> list[int]:
+    """Require exactly one distinct repository ID for every managed GitHub heading."""
     matches = list(REPO_LINK_PATTERN.finditer(block))
     heading_count = len(SELECTED_HEADING_PATTERN.findall(block))
     if not matches or len(matches) != heading_count:
@@ -104,7 +109,9 @@ def rewrite_repo_links(
     block: str,
     resolved_urls: dict[int, str],
 ) -> str:
+    """Replace only the URL of each managed heading, retaining its text and marker."""
     def replace(match: re.Match[str]) -> str:
+        """Resolve the matched heading’s stable repository ID or fail if its verified URL is missing."""
         repo_id = int(match.group("repo_id"))
         try:
             url = resolved_urls[repo_id]
@@ -119,6 +126,7 @@ def update_selected_work(
     readme: str,
     resolver: Callable[[int], str] | None = None,
 ) -> str:
+    """Resolve all managed repository IDs before replacing any Selected Work links."""
     if resolver is None:
         resolver = resolve_repo_url
     start, end = selected_work_bounds(readme)
@@ -130,6 +138,7 @@ def update_selected_work(
 
 
 def main() -> int:
+    """Refresh the README links or preserve the previous snapshot on a temporary upstream failure."""
     readme = README_PATH.read_text(encoding="utf-8")
     try:
         updated = update_selected_work(readme)
