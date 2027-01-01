@@ -505,6 +505,7 @@ def _upstream_evidence_score(raw: dict[str, Any]) -> int:
 
 
 def _youtrack_identity(raw: dict[str, Any], seen: set[str]) -> str:
+    """Bind an explicitly public row to the configured reporter and unique issue ID."""
     identity = raw.get("idReadable")
     reporter = raw.get("reporter")
     if (
@@ -521,6 +522,7 @@ def _youtrack_identity(raw: dict[str, Any], seen: set[str]) -> str:
 
 
 def _youtrack_classification(raw: dict[str, Any]) -> dict[str, str]:
+    """Require one authoritative Type and State value before ranking a report."""
     custom_fields = raw.get("customFields")
     if not isinstance(custom_fields, list):
         raise TypeError("YouTrack issue fields are invalid")
@@ -541,6 +543,7 @@ def _youtrack_classification(raw: dict[str, Any]) -> dict[str, str]:
 
 
 def _youtrack_evidence(raw: dict[str, Any]) -> tuple[str | None, str, int, datetime]:
+    """Validate the evidence fields and normalize the creation time to UTC."""
     body, title = raw.get("description"), raw.get("summary")
     comments, created_ms = raw.get("commentsCount"), raw.get("created")
     if (
@@ -558,6 +561,7 @@ def _youtrack_evidence(raw: dict[str, Any]) -> tuple[str | None, str, int, datet
 
 
 def _youtrack_candidate(raw: dict[str, Any], identity: str) -> tuple[int, datetime, str, str, str] | None:
+    """Score an eligible bug and escape its title for literal Markdown display."""
     classification = _youtrack_classification(raw)
     state = classification["State"]
     eligible_states = {"Open", "In Progress", "Reopened", "Submitted", "Fixed", "Verified"}
@@ -574,6 +578,7 @@ def _youtrack_candidate(raw: dict[str, Any], identity: str) -> tuple[int, dateti
 
 
 def _youtrack_page(page: int) -> list[dict[str, Any]]:
+    """Fetch a bounded page anonymously from the fixed JetBrains issue endpoint."""
     fields = (
         "idReadable,summary,description,reporter(login),created,visibility($type),"
         "customFields(name,value(name)),commentsCount"
@@ -632,6 +637,7 @@ def _youtrack_notable_report() -> list[str]:
 def _verified_fix_event(
     event: dict[str, Any], repo: str, closed: str, closing: re.Pattern[str]
 ) -> dict[str, Any] | None:
+    """Accept only an explicit same-repository PR closure merged before the issue closed."""
     if event.get("event") != "cross-referenced":
         return None
     source = (event.get("source") or {}).get("issue") or {}

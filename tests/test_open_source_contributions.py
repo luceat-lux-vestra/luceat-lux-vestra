@@ -993,6 +993,7 @@ class PublicIssueSearchFallbackTest(unittest.TestCase):
 
 def youtrack_issue(number=1, *, state="Open", kind="Bug", reporter="reporter",
                    visibility="UnlimitedVisibility", title="A detailed report", created=1798406394738):
+    """Construct a synthetic YouTrack issue without using a real reporter or issue ID."""
     return {
         "$type": "Issue", "idReadable": f"TEST-{number}", "summary": title,
         "description": (
