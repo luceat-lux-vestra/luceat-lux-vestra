@@ -600,7 +600,7 @@ def _youtrack_public_row(raw: Any) -> dict[str, Any] | None:
         raise TypeError("YouTrack issue search returned an invalid issue")
     visibility = raw.get("visibility")
     if not isinstance(visibility, dict):
-        raise RuntimeError("YouTrack issue visibility is invalid")
+        raise TypeError("YouTrack issue visibility is invalid")
     if visibility.get("$type") == "LimitedVisibility":
         return None
     if visibility != {"$type": "UnlimitedVisibility"}:

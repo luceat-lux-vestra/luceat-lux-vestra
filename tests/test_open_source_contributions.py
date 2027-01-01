@@ -1054,7 +1054,7 @@ class YouTrackReportTest(unittest.TestCase):
         """Missing visibility must never be treated as proof of public access."""
         raw = youtrack_issue()
         del raw["visibility"]
-        with patch.object(subject, "request_bytes", return_value=json.dumps([raw]).encode()), self.assertRaises(RuntimeError):
+        with patch.object(subject, "request_bytes", return_value=json.dumps([raw]).encode()), self.assertRaises(TypeError):
             subject._youtrack_notable_report()
 
     def test_incorrect_public_author_and_malformed_classification_fail(self):
