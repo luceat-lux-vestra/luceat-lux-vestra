@@ -16,11 +16,13 @@ on:
       - "assets/github-overview-light.svg"
       - "assets/github-stats-dark.svg"
       - "assets/github-stats-light.svg"
+      - "assets/github-metrics.json"
       - ".github/workflows/update-profile.yml"
       - "scripts/update_profile.py"
       - "scripts/update_selected_work.py"
       - "scripts/publish_profile_refresh.py"
       - "scripts/render_github_overview.py"
+      - "scripts/github_metrics_snapshot.py"
       - "tests/test_publications_locale_selection.py"
       - "tests/test_update_selected_work.py"
       - "tests/test_update_profile_workflow.py"
@@ -28,6 +30,7 @@ on:
       - "tests/test_update_profile_refresh.py"
       - "tests/test_open_source_contributions.py"
       - "tests/test_profile_transport_security.py"
+      - "tests/test_github_metrics_snapshot.py"
   push:
     branches: [main]
     paths:
@@ -36,12 +39,14 @@ on:
       - "scripts/update_selected_work.py"
       - "scripts/publish_profile_refresh.py"
       - "scripts/render_github_overview.py"
+      - "scripts/github_metrics_snapshot.py"
       - "tests/test_update_selected_work.py"
       - "tests/test_update_profile_workflow.py"
       - "tests/test_publish_profile_refresh.py"
       - "tests/test_update_profile_refresh.py"
       - "tests/test_open_source_contributions.py"
       - "tests/test_profile_transport_security.py"
+      - "tests/test_github_metrics_snapshot.py"
 
 permissions:
   contents: read
@@ -87,8 +92,8 @@ jobs:
     # Owner opt-in and an approved PR token (fine-grained repo-only or
     # classic public_repo) are required. PAT-created PRs can trigger ordinary
     # validation without the native workflow-token PR approval prompt.
-    # Statistics are snapshots from the last substantive README refresh;
-    # stats-only changes do not open PRs. This job never approves or merges.
+    # Repository/star changes qualify immediately; independent other metrics
+    # at most weekly from the last published snapshot. This job never merges.
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.PROFILE_REFRESH_PR_ENABLED == 'true'
     needs: validate
     runs-on: ubuntu-latest
@@ -101,6 +106,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: true # Required for the new generated-only branch push.
+          fetch-depth: 0 # Exact protected-main snapshot publication age, including delayed merges.
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

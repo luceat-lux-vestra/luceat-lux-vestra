@@ -2,17 +2,15 @@
 """Render the light and dark profile overview cards from GitHub repository and calendar metrics."""
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 
-from update_profile import (
-    ASSETS_DIR,
-    USER,
-    contribution_calendar,
-    owned_public_repo_stats,
-    search_total,
-    write_text,
-    xml_escape,
-)
+if __package__:
+    from .github_metrics_snapshot import MetricsSnapshot, load_snapshot
+    from .update_profile import ASSETS_DIR, write_text, xml_escape
+else:
+    from github_metrics_snapshot import MetricsSnapshot, load_snapshot
+    from update_profile import ASSETS_DIR, write_text, xml_escape
+
 
 WIDTH = 880
 HEIGHT = 376
@@ -119,12 +117,11 @@ def month_labels(parsed: list[tuple[date, int]], first_sunday: date, muted: str)
     return "".join(labels)
 
 
-def overview_svg(*, dark: bool) -> str:
+def overview_svg(snapshot: MetricsSnapshot, *, dark: bool) -> str:
     """Build the overview cards and rolling contribution calendar with the selected palette."""
-    repos, stars = owned_public_repo_stats()
-    prs = search_total(f"author:{USER} is:pr is:public")
-    issues = search_total(f"author:{USER} is:issue is:public")
-    total, days, start_date, end_date = contribution_calendar()
+    snapshot.validated()
+    repos, stars, prs, issues = snapshot.repos, snapshot.stars, snapshot.public_prs, snapshot.public_issues
+    total, days, start_date, end_date = snapshot.contributions, snapshot.render_days(), snapshot.start, snapshot.end
 
     bg = "#0d1117" if dark else "#ffffff"
     border = "#30363d" if dark else "#d0d7de"
@@ -191,7 +188,7 @@ def overview_svg(*, dark: bool) -> str:
         legend.append(f'<rect x="{legend_x + i * 15}" y="347" width="10" height="10" rx="2" fill="{fill}"/>')
     legend.append(f'<text x="{legend_x + 80}" y="357" font-size="9.5" fill="{muted}">More</text>')
 
-    updated = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    updated = end_date
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" viewBox="0 0 {WIDTH} {HEIGHT}">'
         '<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}</style>'
@@ -213,8 +210,9 @@ def overview_svg(*, dark: bool) -> str:
 
 def main() -> None:
     """Write the two theme variants to the configured generated assets directory."""
-    write_text(ASSETS_DIR / "github-overview-light.svg", overview_svg(dark=False))
-    write_text(ASSETS_DIR / "github-overview-dark.svg", overview_svg(dark=True))
+    snapshot = load_snapshot((ASSETS_DIR / "github-metrics.json").read_bytes())
+    write_text(ASSETS_DIR / "github-overview-light.svg", overview_svg(snapshot, dark=False))
+    write_text(ASSETS_DIR / "github-overview-dark.svg", overview_svg(snapshot, dark=True))
 
 
 if __name__ == "__main__":

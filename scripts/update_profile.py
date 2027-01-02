@@ -18,6 +18,13 @@ from pathlib import Path
 from typing import Any, NoReturn
 from xml.parsers import expat
 
+if __package__:
+    from .github_metrics_snapshot import MetricsSnapshot
+    from .github_metrics_snapshot import count as metric_count
+else:
+    from github_metrics_snapshot import MetricsSnapshot
+    from github_metrics_snapshot import count as metric_count
+
 USER = os.environ.get("GITHUB_USER", "luceat-lux-vestra")
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
 README_PATH = Path(os.environ.get("README_PATH", "README.md"))
@@ -1182,24 +1189,161 @@ def external_contributions(
     return lines
 
 
+def _public_repo_name(row: dict[str, Any]) -> str:
+    """Bind the canonical repository name to the verified public owner's identity."""
+    full_name, owner = row.get("full_name"), row.get("owner")
+    if not isinstance(owner, dict) or not isinstance(owner.get("login"), str) or owner["login"].lower() != USER.lower():
+        raise RuntimeError("Unverified public repository owner")
+    if not isinstance(full_name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full_name):
+        raise RuntimeError("Unverified public repository name")
+    name = full_name.lower()
+    if not name.startswith(USER.lower() + "/"):
+        raise RuntimeError("Unverified public repository identity")
+    return name
+
+
+def _public_repo_metric(row: Any) -> tuple[int, str, bool, int]:
+    """Read one qualified public repository record without coercing provider fields."""
+    if not isinstance(row, dict):
+        raise TypeError("Invalid public repository inventory row")
+    identity = row.get("id")
+    if type(identity) is not int or identity <= 0:
+        raise RuntimeError("Unverified public repository ID")
+    if row.get("private") is not False or type(row.get("fork")) is not bool:
+        raise RuntimeError("Unverified public repository visibility")
+    return identity, _public_repo_name(row), row["fork"], metric_count(row.get("stargazers_count"))
+
+
+def _register_repo_identity(identity: int, name: str, seen_ids: set[int], seen_names: set[str]) -> None:
+    """Reject duplicates and track complete inventory coverage across pages."""
+    if identity in seen_ids or name in seen_names:
+        raise RuntimeError("Duplicate public repository identity")
+    seen_ids.add(identity)
+    seen_names.add(name)
+
+
 def owned_public_repo_stats() -> tuple[int, int]:
-    """Count owned non-fork public repositories and sum their reported stars."""
-    repo_count = 0
-    stars = 0
-    page = 1
-    while True:
-        repos = github_json(f"/users/{USER}/repos", {"type": "owner", "sort": "full_name", "per_page": 100, "page": page})
-        if not repos:
-            break
-        for repo in repos:
-            if repo.get("fork"):
+    """Count unique owned non-fork public repositories, including archived ones."""
+    repo_count = stars = 0
+    seen_ids: set[int] = set()
+    seen_names: set[str] = set()
+    profile_name = f"{USER.lower()}/{USER.lower()}"
+    for page in range(1, 31):
+        rows = github_json(f"/users/{USER}/repos", {"type": "owner", "sort": "full_name", "per_page": 100, "page": page})
+        if not isinstance(rows, list) or len(rows) > 100:
+            raise RuntimeError("Invalid public repository inventory page")
+        for row in rows:
+            identity, name, fork, value = _public_repo_metric(row)
+            _register_repo_identity(identity, name, seen_ids, seen_names)
+            if name == profile_name and fork:
+                raise RuntimeError("Own profile repository identity cannot be a fork")
+            if not fork:
+                repo_count += 1
+                stars += value
+        if len(rows) < 100:
+            if profile_name not in seen_names:
+                raise RuntimeError("Public repository inventory lacks its own profile repository")
+            return repo_count, stars
+    raise RuntimeError("Public repository inventory pagination limit reached")
+
+
+def _refresh_date(value: Any) -> str:
+    """Verify provider UTC timestamps before using only their calendar date."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value):
+        raise RuntimeError("Invalid managed refresh activity timestamp")
+    try:
+        return datetime.fromisoformat(value).date().isoformat()
+    except ValueError as exc:
+        raise RuntimeError("Invalid managed refresh activity timestamp") from exc
+
+
+def _profile_pr_identity(row: Any) -> tuple[int, bool]:
+    """Read the exact PR number and author before examining owner-only branch evidence."""
+    if not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] <= 0:
+        raise RuntimeError("Invalid profile PR history row")
+    actor = row.get("user")
+    login = actor.get("login") if isinstance(actor, dict) else None
+    if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9-]+(?:\[bot\])?", login):
+        raise RuntimeError("Unknown profile PR author identity")
+    return row["number"], login.lower() == USER.lower()
+
+
+def _profile_pr_branch(row: dict[str, Any]) -> str:
+    """An owner-authored historical PR must have an unambiguous branch identity."""
+    head = row.get("head")
+    ref = head.get("ref") if isinstance(head, dict) else None
+    if not isinstance(ref, str):
+        raise TypeError("Unknown profile PR branch identity")
+    return ref
+
+
+def _same_managed_origin(row: dict[str, Any], ref: str, repository: str) -> bool:
+    """Only same-repository reserved branches can be automation, never a confirmed fork."""
+    if not ref.startswith("automation/profile-refresh-"):
+        return False
+    origin = row["head"].get("repo")
+    origin_name = origin.get("full_name") if isinstance(origin, dict) else None
+    if not isinstance(origin_name, str):
+        raise TypeError("Unknown managed refresh repository identity")
+    return origin_name.lower() == repository.lower()
+
+
+def _managed_refresh_dates(row: dict[str, Any], ref: str, authored: bool) -> set[str]:
+    """Prove the reserved automation identity and creation/merge lifecycle dates."""
+    body = row.get("body")
+    if (not re.fullmatch(r"automation/profile-refresh-[1-9][0-9]*-[1-9][0-9]*", ref)
+            or not authored or row.get("title") != "chore: refresh profile activity"
+            or not isinstance(body, str) or body.splitlines().count("<!-- managed-profile-refresh:v1 -->") != 1
+            or "merged_at" not in row):
+        raise RuntimeError("Unverified historical managed refresh identity")
+    created = _refresh_date(row.get("created_at"))
+    dates = {created}
+    if row["merged_at"] is not None:
+        merged = _refresh_date(row["merged_at"])
+        if row["merged_at"] < row["created_at"]:
+            raise RuntimeError("Managed refresh merged before creation")
+        dates.add(merged)
+    return dates
+
+
+def managed_refresh_evidence() -> tuple[int, tuple[str, ...], int]:
+    """Read complete public profile PR history; identify only verified automation.
+
+    A reviewer may wrap the PR body, so historical read-only classification
+    accepts one exact marker line anywhere. Count ordinary owner-authored PRs
+    separately, including ordinary work from a fork. Active guards are unchanged.
+    """
+    repository = f"{USER}/{USER}"
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,39}", USER):
+        raise RuntimeError("Invalid profile repository identity")
+    seen: set[int] = set()
+    dates: set[str] = set()
+    managed = manual = 0
+    for page in range(1, 31):
+        rows = github_json(f"/repos/{repository}/pulls", {"state": "all", "per_page": 100, "page": page})
+        if not isinstance(rows, list) or len(rows) > 100:
+            raise RuntimeError("Invalid profile PR history page")
+        for row in rows:
+            number, authored = _profile_pr_identity(row)
+            if number in seen:
+                raise RuntimeError("Duplicate profile PR history row")
+            seen.add(number)
+            # Verified other authors cannot affect our historical counts. A
+            # deleted contributor fork is irrelevant here, but remains subject
+            # to the separate strict live-PR overlap and mutation guards.
+            if not authored:
                 continue
-            repo_count += 1
-            stars += int(repo.get("stargazers_count") or 0)
-        if len(repos) < 100:
-            break
-        page += 1
-    return repo_count, stars
+            ref = _profile_pr_branch(row)
+            if _same_managed_origin(row, ref, repository):
+                dates.update(_managed_refresh_dates(row, ref, authored))
+                managed += 1
+            else:
+                manual += 1
+        if len(rows) < 100:
+            if not seen:
+                raise RuntimeError("Profile PR history unexpectedly empty")
+            return managed, tuple(sorted(dates)), manual
+    raise RuntimeError("Profile PR history pagination limit reached")
 
 
 def search_total(query: str) -> int:
@@ -1211,6 +1355,16 @@ def search_total(query: str) -> int:
         raise RuntimeError("GitHub metric search scope is invalid")
     total, _ = _search_page(kinds[0], {"q": query, "per_page": 10}, authored=True)
     return total
+
+
+def outside_profile_pr_total() -> int:
+    """Sample an independent public PR population that excludes the refresh repository."""
+    repository = f"{USER}/{USER}"
+    query = f"author:{USER} is:pr is:public -repo:{repository}"
+    total, rows = _search_page("pr", {"q": query, "per_page": 10}, authored=True)
+    if any(_search_identity(row)[0].lower() == repository.lower() for row in rows):
+        raise RuntimeError("Independent public PR search included the refresh repository")
+    return metric_count(total)
 
 
 def contribution_calendar() -> tuple[int, list[dict[str, Any]], str, str]:
@@ -1242,7 +1396,7 @@ def contribution_calendar() -> tuple[int, list[dict[str, Any]], str, str]:
     days: list[dict[str, Any]] = []
     for week in calendar["weeks"]:
         days.extend(week["contributionDays"])
-    return int(calendar["totalContributions"]), days, start.date().isoformat(), now.date().isoformat()
+    return metric_count(calendar["totalContributions"]), days, start.date().isoformat(), now.date().isoformat()
 
 
 def xml_escape(value: str) -> str:
@@ -1356,35 +1510,32 @@ def heatmap_svg(total: int, days: list[dict[str, Any]], start_date: str, end_dat
     )
 
 
+def metric_asset_contents(snapshot: MetricsSnapshot) -> dict[str, str]:
+    """Render the four existing cards/calendars from one verified snapshot."""
+    snapshot.validated()
+    result = {}
+    for theme, dark in (("light", False), ("dark", True)):
+        result[f"github-stats-{theme}.svg"] = stats_svg(snapshot.labels(), dark=dark)
+        result[f"github-contributions-{theme}.svg"] = heatmap_svg(
+            snapshot.contributions, snapshot.render_days(), snapshot.start, snapshot.end, dark=dark
+        )
+    return result
+
+
 def generate_github_assets() -> None:
-    """Regenerate light and dark statistics and contribution SVGs from verified public metrics."""
+    """Read metrics once; both overview themes consume the same public snapshot."""
     repos, stars = owned_public_repo_stats()
+    # Keep the raw displayed PR total separate from independent evidence.
+    # Search indexing of generated refresh PRs can never itself qualify.
+    managed = managed_refresh_evidence()
     prs = search_total(f"author:{USER} is:pr is:public")
     issues = search_total(f"author:{USER} is:issue is:public")
-    contributions, days, start_date, end_date = contribution_calendar()
-
-    metrics = [
-        ("Owned public repos", str(repos)),
-        ("Stars earned", str(stars)),
-        ("Public PRs authored", str(prs)),
-        ("Public issues authored", str(issues)),
-        ("365d contributions", f"{contributions:,}"),
-    ]
-
-    write_text(ASSETS_DIR / "github-stats-light.svg", stats_svg(metrics, dark=False))
-    write_text(ASSETS_DIR / "github-stats-dark.svg", stats_svg(metrics, dark=True))
-    write_text(
-        ASSETS_DIR / "github-contributions-light.svg",
-        heatmap_svg(contributions, days, start_date, end_date, dark=False),
-    )
-    write_text(
-        ASSETS_DIR / "github-contributions-dark.svg",
-        heatmap_svg(contributions, days, start_date, end_date, dark=True),
-    )
-    print(
-        "github metrics: "
-        f"repos={repos}, stars={stars}, public_prs={prs}, public_issues={issues}, 365d_contributions={contributions}"
-    )
+    snapshot = MetricsSnapshot.from_provider(repos, stars, prs, issues, contribution_calendar(), managed, outside_profile_pr_total())
+    for path, content in metric_asset_contents(snapshot).items():
+        write_text(ASSETS_DIR / path, content)
+    (ASSETS_DIR / "github-metrics.json").write_bytes(snapshot.canonical_bytes())
+    print(f"github metrics: repos={repos}, stars={stars}, public_prs={prs}, public_issues={issues}, "
+          f"365d_contributions={snapshot.contributions}, managed_refreshes={snapshot.managed_refreshes}")
 
 
 def _all_recent_entries_expired(entries: list[str], cutoff: date) -> bool:
