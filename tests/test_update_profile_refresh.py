@@ -14,9 +14,12 @@ README = """# Profile
 
 ## Writing & Knowledge
 
-### Engineering Knowledge
+### Sites & Resources
 
-[Browse Engineering Knowledge](https://github.com/luceat-lux-vestra/engineering-knowledge)
+- [ox0.uk](https://ox0.uk/) — Personal engineering home.
+- [Engineering Knowledge (EK)](https://ek.ox0.uk/) — Living knowledge base for backend engineering, architecture, distributed systems, and engineering patterns.
+- [Research to Action (R2A)](https://r2a.ox0.uk/) — Research notes and practical applications.
+- [Blog](https://blog.ox0.uk/) — Technical articles, experiments, and engineering reflections.
 
 ### Recent Publications
 
@@ -80,9 +83,10 @@ class ProfileRefreshTest(unittest.TestCase):
         self.assertIn("- new notable", actual)
         self.assertNotIn("- old notable", actual)
         self.assertNotIn("old writing", actual)
-        # The feed updater must never overwrite the permanent EK entry.
-        self.assertIn("[Browse Engineering Knowledge](https://github.com/luceat-lux-vestra/engineering-knowledge)", actual)
-        self.assertLess(actual.index("### Engineering Knowledge"), actual.index("- new writing"))
+        # The complete permanent sites directory must survive feed updates unchanged.
+        sites_directory = README.split("### Recent Publications", 1)[0]
+        self.assertEqual(actual.split("### Recent Publications", 1)[0], sites_directory)
+        self.assertLess(actual.index("### Sites & Resources"), actual.index("- new writing"))
 
     def test_unexpected_empty_contribution_section_cannot_erase_prior_snapshot(self):
         """An unexpectedly empty upstream response cannot erase previously verified contributions."""

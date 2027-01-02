@@ -26,23 +26,24 @@ class UpdateProfileWorkflowTest(unittest.TestCase):
         self.assertNotIn('YOUTRACK_REPORTER', run)
         self.assertNotIn('YOUTRACK_REPORTER', publish)
 
-    def test_writing_and_knowledge_keeps_ek_outside_feed_managed_publications(self):
-        """Keep engineering knowledge out of the feed-managed publication region."""
+    def test_writing_and_knowledge_keeps_sites_outside_feed_managed_publications(self):
+        """Keep the public site directory separate from automatic publications."""
         source = Path('README.md').read_text(encoding='utf-8')
-        self.assertIn('## Writing & Knowledge', source)
-        self.assertIn('### Engineering Knowledge', source)
-        self.assertIn('### Recent Publications', source)
-        self.assertIn('https://github.com/luceat-lux-vestra/engineering-knowledge', source)
-        self.assertIn('<!-- LATEST-WRITING:START -->', source)
-        self.assertIn('<!-- LATEST-WRITING:END -->', source)
-        ek_position = source.index('### Engineering Knowledge')
+        directory_position = source.index('### Sites & Resources')
         publications_position = source.index('### Recent Publications')
         start = source.index('<!-- LATEST-WRITING:START -->')
         end = source.index('<!-- LATEST-WRITING:END -->')
-        self.assertLess(ek_position, publications_position)
+        self.assertLess(source.index('## Writing & Knowledge'), directory_position)
+        self.assertLess(directory_position, publications_position)
         self.assertLess(publications_position, start)
         self.assertLess(start, end)
-        self.assertNotIn('engineering-knowledge', source[start:end])
+        directory = source[directory_position:publications_position]
+        for url in ('https://ox0.uk/', 'https://ek.ox0.uk/',
+                    'https://r2a.ox0.uk/', 'https://blog.ox0.uk/'):
+            with self.subTest(url=url):
+                self.assertEqual(directory.count(f']({url})'), 1)
+                self.assertNotIn(f']({url})', source[start:end])
+        self.assertNotIn('https://github.com/', directory)
 
 
 if __name__ == '__main__':

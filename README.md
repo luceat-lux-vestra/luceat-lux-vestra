@@ -151,11 +151,12 @@ A JetBrains IDE plugin that exports real database table metadata and relationshi
 
 ## Writing & Knowledge
 
-### Engineering Knowledge
+### Sites & Resources
 
-A living knowledge base of backend engineering, software architecture, distributed systems, and engineering patterns, organized for understanding and long-term reference.
-
-[Browse Engineering Knowledge](https://github.com/luceat-lux-vestra/engineering-knowledge)
+- [ox0.uk](https://ox0.uk/) — Personal engineering home.
+- [Engineering Knowledge (EK)](https://ek.ox0.uk/) — Living knowledge base for backend engineering, architecture, distributed systems, and engineering patterns.
+- [Research to Action (R2A)](https://r2a.ox0.uk/) — Research notes and practical applications.
+- [Blog](https://blog.ox0.uk/) — Technical articles, experiments, and engineering reflections.
 
 ### Recent Publications
 
